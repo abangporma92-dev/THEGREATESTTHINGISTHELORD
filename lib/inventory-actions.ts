@@ -5,7 +5,18 @@ import { auth } from "@/lib/auth/server"
 import { db } from "@/lib/db"
 import { userProfiles } from "@/lib/db/schema"
 import type { Availability, Item } from "@/lib/abang"
-import { deactivateOwnerStoreItem, saveOwnerStoreItemChanges } from "@/lib/store-items"
+import { deactivateOwnerStoreItem, describeSaveStoreItemFailure, getStoreCatalog, saveOwnerStoreItemChanges } from "@/lib/store-items"
+
+export async function refreshStoreCatalog() {
+  try {
+    const { data: session } = await auth.getSession()
+    if (!session?.user) return { success: false as const, error: "Your session expired. Sign in again." }
+    return { success: true as const, items: await getStoreCatalog() }
+  } catch (error) {
+    console.error("[v0] Store catalog could not be refreshed", error)
+    return { success: false as const, error: "We couldn't load the latest listings." }
+  }
+}
 
 function getObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null
@@ -79,8 +90,8 @@ export async function updateOwnerStoreItem(itemIdInput: unknown, changesInput: u
       changes,
     )
 
-    if (!saved) {
-      return { success: false as const, error: "This dress is not assigned to your store." }
+    if (!saved.ok) {
+      return { success: false as const, error: describeSaveStoreItemFailure(saved, changes.inventoryCount) }
     }
 
     return { success: true as const }

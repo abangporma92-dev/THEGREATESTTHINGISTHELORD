@@ -7,7 +7,7 @@ import { auth } from "@/lib/auth/server"
 import { db } from "@/lib/db"
 import { getRentalOverviewForUser } from "@/lib/rental-data"
 import { getStoreCatalogItem } from "@/lib/store-items"
-import { getItemAvailability, type RentalMessage } from "@/lib/abang"
+import { getItemAvailability, type RentalMessage, type RentalRequest } from "@/lib/abang"
 import { notifications, rentalMessages, rentalRequests, rentalReviews, storeItems, userProfiles } from "@/lib/db/schema"
 
 function isCalendarDate(value: unknown): value is string {
@@ -20,6 +20,41 @@ function getObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null
     ? (value as Record<string, unknown>)
     : {}
+}
+
+const CLIENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+function readClientId(value: unknown) {
+  return typeof value === "string" && CLIENT_ID_PATTERN.test(value) ? value.toLowerCase() : null
+}
+
+function buildCreatedRequestResult(
+  requestId: string,
+  item: { id: string; name: string; store: string },
+  stored: { customerName: string; startDate: string; endDate: string; status: RentalRequest["status"] },
+) {
+  return {
+    success: true as const,
+    requestId,
+    request: {
+      id: requestId,
+      itemId: item.id,
+      itemName: item.name,
+      store: item.store,
+      customerName: stored.customerName,
+      startDate: stored.startDate,
+      endDate: stored.endDate,
+      status: stored.status,
+      returnedAt: null,
+      ownerArchived: false,
+      chatArchived: false,
+      renterRatingAverage: 0,
+      renterRatingCount: 0,
+      itemReviewSubmitted: false,
+      renterReviewSubmitted: false,
+      messages: [],
+    } satisfies RentalRequest,
+  }
 }
 
 async function getCurrentUser() {
@@ -111,8 +146,23 @@ export async function createRentalRequest(input: unknown) {
       return { success: false as const, error: "You cannot request a dress from your own store." }
     }
 
-    const requestId = randomUUID()
+    const requestId = readClientId(values.clientRequestId) ?? randomUUID()
     const customerName = (currentUser.name?.trim() || currentUser.email).slice(0, 160)
+
+    // A retried submission (double-click, flaky network) reuses its client ID and gets the
+    // reservation that was already stored instead of a second booking.
+    const [existingRequest] = await db
+      .select({ renterUserId: rentalRequests.renterUserId, itemId: rentalRequests.itemId, startDate: rentalRequests.startDate, endDate: rentalRequests.endDate, status: rentalRequests.status, customerName: rentalRequests.customerName })
+      .from(rentalRequests)
+      .where(eq(rentalRequests.id, requestId))
+      .limit(1)
+    if (existingRequest) {
+      if (existingRequest.renterUserId !== currentUser.id || existingRequest.itemId !== item.id) {
+        return { success: false as const, error: "Reload the page and submit the request again." }
+      }
+      return buildCreatedRequestResult(requestId, item, existingRequest)
+    }
+
     const bookingResult = await db.transaction(async (tx) => {
       const [storedItem] = await tx
         .select({
@@ -156,7 +206,7 @@ export async function createRentalRequest(input: unknown) {
         return { success: false as const, error: "All available units are already requested for some of those dates." } as const
       }
 
-      await tx.insert(rentalRequests).values({
+      const inserted = await tx.insert(rentalRequests).values({
         id: requestId,
         renterUserId: currentUser.id,
         ownerUserId,
@@ -166,7 +216,9 @@ export async function createRentalRequest(input: unknown) {
         customerName,
         startDate,
         endDate,
-      })
+      }).onConflictDoNothing({ target: rentalRequests.id }).returning({ id: rentalRequests.id })
+      if (inserted.length === 0) return { success: true as const, duplicate: true as const }
+
       await tx.insert(notifications).values({
         id: `rental-request:${requestId}`,
         userId: ownerUserId,
@@ -176,33 +228,12 @@ export async function createRentalRequest(input: unknown) {
         relatedRequestId: requestId,
       })
 
-      return { success: true as const }
+      return { success: true as const, duplicate: false as const }
     })
 
     if (!bookingResult.success) return bookingResult
 
-    return {
-      success: true as const,
-      requestId,
-      request: {
-        id: requestId,
-        itemId: item.id,
-        itemName: item.name,
-        store: item.store,
-        customerName,
-        startDate,
-        endDate,
-        status: "Pending Approval" as const,
-        returnedAt: null,
-        ownerArchived: false,
-        chatArchived: false,
-        renterRatingAverage: 0,
-        renterRatingCount: 0,
-        itemReviewSubmitted: false,
-        renterReviewSubmitted: false,
-        messages: [],
-      },
-    }
+    return buildCreatedRequestResult(requestId, item, { customerName, startDate, endDate, status: "Pending Approval" })
   } catch (error) {
     console.error("[v0] Rental request could not be created", error)
     return { success: false as const, error: "We couldn't submit your rental request. Please try again." }
@@ -266,7 +297,22 @@ export async function sendRentalMessage(input: unknown) {
 
       if (!senderRole) return { success: false as const, error: "You do not have permission to message this request." } as const
 
-      const messageId = randomUUID()
+      const messageId = readClientId(values.clientMessageId) ?? randomUUID()
+      const [existingMessage] = await tx
+        .select({ requestId: rentalMessages.requestId, senderUserId: rentalMessages.senderUserId, body: rentalMessages.body, createdAt: rentalMessages.createdAt })
+        .from(rentalMessages)
+        .where(eq(rentalMessages.id, messageId))
+        .limit(1)
+      if (existingMessage) {
+        if (existingMessage.senderUserId !== currentUser.id || existingMessage.requestId !== requestId) {
+          return { success: false as const, error: "Reload the conversation and send the message again." } as const
+        }
+        return {
+          success: true as const,
+          message: { id: messageId, sender: senderRole, senderName, text: existingMessage.body, sentAt: existingMessage.createdAt.toISOString() },
+        }
+      }
+
       const createdAt = new Date()
       await tx.insert(rentalMessages).values({
         id: messageId,

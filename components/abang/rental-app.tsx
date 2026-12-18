@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useRef, useState } from "react"
 import useSWR from "swr"
 import { useRouter } from "next/navigation"
 import { authClient } from "@/lib/auth/client"
@@ -30,7 +30,7 @@ import {
   updateOwnerCompletedRentalHistory,
   updateRentalRequestStatus,
 } from "@/lib/rental-actions"
-import { removeOwnerStoreItem, updateOwnerStoreItem } from "@/lib/inventory-actions"
+import { refreshStoreCatalog, removeOwnerStoreItem, updateOwnerStoreItem } from "@/lib/inventory-actions"
 import { AppShell, type AppTab } from "@/components/abang/app-shell"
 import { SignInScreen } from "@/components/abang/sign-in-screen"
 import { SearchScreen } from "@/components/abang/search-screen"
@@ -108,6 +108,28 @@ export function RentalApp({
       },
     },
   )
+  const { mutate: mutateCatalog } = useSWR<Item[]>(
+    user && screen !== "sign-in" ? `store-catalog:${user.email}` : null,
+    async () => {
+      const result = await refreshStoreCatalog()
+      if (!result.success) throw new Error(result.error)
+      return result.items
+    },
+    {
+      fallbackData: initialItems,
+      refreshInterval: user && screen !== "sign-in" ? 10_000 : 0,
+      revalidateOnMount: false,
+      revalidateOnFocus: Boolean(user),
+      revalidateOnReconnect: Boolean(user),
+      dedupingInterval: 3_000,
+      keepPreviousData: true,
+      onSuccess: (catalog) => {
+        setItems(catalog)
+        setSelectedItem((previous) => previous ? catalog.find((item) => item.id === previous.id) ?? previous : previous)
+      },
+    },
+  )
+  const rentalAttemptRef = useRef<{ key: string; id: string } | null>(null)
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null)
   const [justSubmitted, setJustSubmitted] = useState(false)
   const [isSubmittingRequest, setIsSubmittingRequest] = useState(false)
@@ -183,6 +205,7 @@ export function RentalApp({
 
       setItems((previous) => previous.map((item) => item.id === id ? { ...item, ...changes } : item))
       setSelectedItem((previous) => previous?.id === id ? { ...previous, ...changes } : previous)
+      void mutateCatalog()
       return result
     } catch {
       const error = "We couldn't save this dress. Please try again."
@@ -200,10 +223,11 @@ export function RentalApp({
     formData.append("pricePerDay", String(input.pricePerDay))
     formData.append("inventoryCount", String(input.inventoryCount))
     formData.append("file", input.photo)
+    formData.append("clientRequestId", input.clientRequestId)
 
     try {
       const response = await fetch("/api/store-items", { method: "POST", body: formData })
-      const result = await response.json() as { item?: unknown; error?: string }
+      const result = await response.json().catch(() => ({})) as { item?: unknown; error?: string }
       if (!response.ok || !result.item || typeof result.item !== "object") {
         const error = result.error || "We couldn't add this dress. Please try again."
         setActionError(error)
@@ -212,6 +236,7 @@ export function RentalApp({
 
       const item = result.item as Item
       setItems((previous) => [item, ...previous.filter((existing) => existing.id !== item.id)])
+      void mutateCatalog()
       return { success: true, item }
     } catch {
       const error = "We couldn't add this dress. Please try again."
@@ -230,6 +255,7 @@ export function RentalApp({
       }
       setItems((previous) => previous.filter((item) => item.id !== id))
       setSelectedItem((previous) => previous?.id === id ? null : previous)
+      void mutateCatalog()
       return { success: true }
     } catch {
       const error = "We couldn't remove this dress. Please try again."
@@ -294,7 +320,8 @@ export function RentalApp({
     }
 
     setActionError("")
-    const optimisticMessageId = `pending:${crypto.randomUUID()}`
+    const clientMessageId = crypto.randomUUID()
+    const optimisticMessageId = `pending:${clientMessageId}`
     const sender: RentalMessage["sender"] = user.type === "owner" ? "owner" : "renter"
     const optimisticMessage: RentalMessage = {
       id: optimisticMessageId,
@@ -314,7 +341,7 @@ export function RentalApp({
     }
 
     try {
-      const result = await sendRentalMessage({ requestId, body: text })
+      const result = await sendRentalMessage({ requestId, body: text, clientMessageId })
       if (!result.success) {
         removeOptimisticMessage()
         setActionError(result.error)
@@ -343,7 +370,7 @@ export function RentalApp({
         method: "POST",
         body: formData,
       })
-      const result = await response.json() as { imageUrl?: unknown; error?: string }
+      const result = await response.json().catch(() => ({})) as { imageUrl?: unknown; error?: string }
       if (!response.ok || typeof result.imageUrl !== "string") {
         const error = result.error || "We couldn't upload this photo. Please try again."
         setActionError(error)
@@ -353,6 +380,7 @@ export function RentalApp({
       const changes = { image: result.imageUrl }
       setItems((previous) => previous.map((item) => item.id === id ? { ...item, ...changes } : item))
       setSelectedItem((previous) => previous?.id === id ? { ...previous, ...changes } : previous)
+      void mutateCatalog()
       return { success: true as const }
     } catch {
       const error = "We couldn't upload this photo. Please try again."
@@ -365,17 +393,24 @@ export function RentalApp({
     if (!selectedItem || !user || isSubmittingRequest) return
     setActionError("")
     setIsSubmittingRequest(true)
+    const attemptKey = `${selectedItem.id}:${startDate}:${endDate}`
+    if (rentalAttemptRef.current?.key !== attemptKey) {
+      rentalAttemptRef.current = { key: attemptKey, id: crypto.randomUUID() }
+    }
 
     try {
       const result = await createRentalRequest({
         itemId: selectedItem.id,
         startDate,
         endDate,
+        clientRequestId: rentalAttemptRef.current.id,
       })
       if (!result.success) {
         setActionError(result.error)
+        void mutateCatalog()
         return
       }
+      rentalAttemptRef.current = null
       applyOverview({
         requests: [result.request, ...requests.filter((request) => request.id !== result.request.id)],
         notifications,

@@ -17,6 +17,7 @@ export type NewStoreItemInput = {
   pricePerDay: number
   inventoryCount: number
   photo: File
+  clientRequestId: string
 }
 export type NewStoreItemResult = { success: true; item: Item } | { success: false; error: string }
 export type ShopProfileUpdateResult = { success: true; storeDescription: string } | { success: false; error: string }
@@ -282,9 +283,11 @@ function CreateListingForm({
   const [error, setError] = useState("")
   const [isSubmitting, setIsSubmitting] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const clientRequestIdRef = useRef<string | null>(null)
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (isSubmitting) return
     const normalizedName = name.trim()
     const normalizedDescription = description.trim()
     const normalizedCategory = category.trim()
@@ -318,6 +321,7 @@ function CreateListingForm({
 
     setError("")
     setIsSubmitting(true)
+    clientRequestIdRef.current ??= crypto.randomUUID()
     try {
       const result = await onCreate({
         name: normalizedName,
@@ -326,6 +330,7 @@ function CreateListingForm({
         pricePerDay,
         inventoryCount,
         photo,
+        clientRequestId: clientRequestIdRef.current,
       })
       if (!result.success) {
         setError(result.error)

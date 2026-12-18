@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto"
-import { del, put } from "@vercel/blob"
 import { eq } from "drizzle-orm"
 import { NextRequest, NextResponse } from "next/server"
 import { auth } from "@/lib/auth/server"
 import { db } from "@/lib/db"
 import { userProfiles } from "@/lib/db/schema"
 import { isTrustedAppOrigin } from "@/lib/auth-origin"
-import { canOwnerManageStoreItem, saveOwnerStoreItemChanges } from "@/lib/store-items"
+import { deleteListingImage, getListingImageSrc, putListingImage } from "@/lib/listing-images"
+import { canOwnerManageStoreItem, describeSaveStoreItemFailure, saveOwnerStoreItemChanges } from "@/lib/store-items"
 
 const MAX_IMAGE_SIZE = 4 * 1024 * 1024
 const imageExtensions: Record<string, string> = {
@@ -18,7 +18,7 @@ const imageExtensions: Record<string, string> = {
 }
 
 export async function POST(request: NextRequest) {
-  let uploadedPathname: string | null = null
+  let uploadedTarget: string | null = null
 
   try {
     const { data: session } = await auth.getSession()
@@ -26,7 +26,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Sign in again to update a dress photo." }, { status: 401 })
     }
     if (!isTrustedAppOrigin(request)) {
-      return NextResponse.json({ error: "This request did not come from the app." }, { status: 403 })
+      return NextResponse.json(
+        { error: "This request did not come from the app. Reload the page and try again." },
+        { status: 403 },
+      )
     }
 
     const formData = await request.formData()
@@ -56,39 +59,26 @@ export async function POST(request: NextRequest) {
 
     const canManage = await canOwnerManageStoreItem(session.user.id, profile.storeName, itemId)
     if (!canManage) {
-      return NextResponse.json({ error: "This dress is not assigned to your store." }, { status: 404 })
+      return NextResponse.json({ error: "This dress is not assigned to your store, or it was removed." }, { status: 404 })
     }
 
-    const pathname = `store-items/${randomUUID()}.${imageExtensions[file.type]}`
-    const blob = await put(pathname, file, {
-      access: "private",
-      addRandomSuffix: false,
-      contentType: file.type,
-    })
-    uploadedPathname = blob.pathname
+    const image = await putListingImage(`store-items/${randomUUID()}.${imageExtensions[file.type]}`, file)
+    uploadedTarget = image.cleanupTarget
 
     const saved = await saveOwnerStoreItemChanges(session.user.id, profile.storeName, itemId, {
-      imagePathname: blob.pathname,
+      imagePathname: image.storedValue,
     })
 
-    if (!saved) {
-      await del(uploadedPathname)
-      uploadedPathname = null
-      return NextResponse.json({ error: "This dress is not assigned to your store." }, { status: 404 })
+    if (!saved.ok) {
+      await deleteListingImage(uploadedTarget)
+      uploadedTarget = null
+      return NextResponse.json({ error: describeSaveStoreItemFailure(saved) }, { status: saved.reason === "not_owner" ? 403 : 409 })
     }
 
-    uploadedPathname = null
-    return NextResponse.json({
-      imageUrl: `/api/store-items/image?pathname=${encodeURIComponent(blob.pathname)}`,
-    })
+    uploadedTarget = null
+    return NextResponse.json({ imageUrl: getListingImageSrc(image.storedValue) })
   } catch (error) {
-    if (uploadedPathname) {
-      try {
-        await del(uploadedPathname)
-      } catch (cleanupError) {
-        console.error("[v0] Failed to clean up an unlinked dress photo", cleanupError)
-      }
-    }
+    await deleteListingImage(uploadedTarget)
     console.error("[v0] Owner dress photo upload failed", error)
     return NextResponse.json({ error: "We couldn't upload this photo. Please try again." }, { status: 500 })
   }

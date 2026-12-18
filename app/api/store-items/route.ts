@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto"
-import { del, put } from "@vercel/blob"
 import { eq } from "drizzle-orm"
 import { NextResponse, type NextRequest } from "next/server"
 import { auth } from "@/lib/auth/server"
 import { db } from "@/lib/db"
 import { storeItems, userProfiles } from "@/lib/db/schema"
 import { isTrustedAppOrigin } from "@/lib/auth-origin"
+import { deleteListingImage, getListingImageSrc, putListingImage } from "@/lib/listing-images"
+import { getOwnerCreatedStoreItem, storeItemIdExists } from "@/lib/store-items"
 import type { Item } from "@/lib/abang"
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -15,6 +16,7 @@ const IMAGE_EXTENSIONS: Record<string, string> = {
   "image/webp": "webp",
   "image/avif": "avif",
 }
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 function readText(formData: FormData, key: string, maximumLength: number) {
   const value = formData.get(key)
@@ -28,13 +30,13 @@ function errorResponse(message: string, status: number) {
 }
 
 export async function POST(request: NextRequest) {
-  let uploadedPathname: string | null = null
+  let uploadedTarget: string | null = null
 
   try {
     const { data: session } = await auth.getSession()
     if (!session?.user) return errorResponse("Sign in to add a dress to your shop.", 401)
     if (!isTrustedAppOrigin(request)) {
-      return errorResponse("This request did not come from the app.", 403)
+      return errorResponse("This request did not come from the app. Reload the page and try again.", 403)
     }
 
     const [profile] = await db
@@ -53,9 +55,17 @@ export async function POST(request: NextRequest) {
     const category = readText(formData, "category", 60)
     const pricePerDayValue = readText(formData, "pricePerDay", 16)
     const inventoryCountValue = readText(formData, "inventoryCount", 8)
+    const clientRequestId = readText(formData, "clientRequestId", 64)
     const pricePerDay = Number(pricePerDayValue)
     const inventoryCount = Number(inventoryCountValue)
     const file = formData.get("file")
+
+    // The client sends one ID per listing attempt, so a double-click or network retry returns
+    // the listing that was already created instead of inserting a duplicate.
+    const itemId = UUID_PATTERN.test(clientRequestId) ? clientRequestId.toLowerCase() : randomUUID()
+    const alreadyCreated = await getOwnerCreatedStoreItem(session.user.id, itemId)
+    if (alreadyCreated) return NextResponse.json({ item: alreadyCreated, duplicate: true }, { status: 200 })
+    if (await storeItemIdExists(itemId)) return errorResponse("Reload the page and try adding the dress again.", 409)
 
     if (name.length < 2 || description.length < 10 || category.length < 2) {
       return errorResponse("Enter a dress name, type, and description before adding the listing.", 400)
@@ -70,30 +80,38 @@ export async function POST(request: NextRequest) {
       return errorResponse("Choose a JPEG, PNG, WebP, or AVIF product photo up to 4 MB.", 400)
     }
 
-    const itemId = randomUUID()
-    const image = await put(`store-items/${itemId}.${IMAGE_EXTENSIONS[file.type]}`, file, {
-      access: "private",
-      addRandomSuffix: false,
-      contentType: file.type,
-    })
-    uploadedPathname = image.pathname
+    const image = await putListingImage(`store-items/${itemId}-${randomUUID()}.${IMAGE_EXTENSIONS[file.type]}`, file)
+    uploadedTarget = image.cleanupTarget
 
-    await db.insert(storeItems).values({
-      id: itemId,
-      ownerUserId: session.user.id,
-      name,
-      description,
-      category,
-      storeName: profile.storeName,
-      storeLocation: profile.storeAddress?.trim() || "Manila",
-      storeOwnerName: session.user.name?.trim() || "Shop owner",
-      imagePathname: image.pathname,
-      videoPathname: null,
-      pricePerDay,
-      inventoryCount,
-      availability: "Available",
-      isActive: true,
-    })
+    const inserted = await db
+      .insert(storeItems)
+      .values({
+        id: itemId,
+        ownerUserId: session.user.id,
+        name,
+        description,
+        category,
+        storeName: profile.storeName,
+        storeLocation: profile.storeAddress?.trim() || "Manila",
+        storeOwnerName: session.user.name?.trim() || "Shop owner",
+        imagePathname: image.storedValue,
+        videoPathname: null,
+        pricePerDay,
+        inventoryCount,
+        availability: "Available",
+        isActive: true,
+      })
+      .onConflictDoNothing({ target: storeItems.id })
+      .returning({ id: storeItems.id })
+
+    if (inserted.length === 0) {
+      await deleteListingImage(uploadedTarget)
+      uploadedTarget = null
+      const concurrent = await getOwnerCreatedStoreItem(session.user.id, itemId)
+      if (concurrent) return NextResponse.json({ item: concurrent, duplicate: true }, { status: 200 })
+      return errorResponse("Reload the page and try adding the dress again.", 409)
+    }
+    uploadedTarget = null
 
     const item: Item = {
       id: itemId,
@@ -105,20 +123,14 @@ export async function POST(request: NextRequest) {
       storeLocation: profile.storeAddress?.trim() || "Manila",
       inventoryCount,
       availability: "Available",
-      image: `/api/store-items/image?pathname=${encodeURIComponent(image.pathname)}`,
+      image: getListingImageSrc(image.storedValue),
       pricePerDay,
       reviews: [],
     }
 
     return NextResponse.json({ item }, { status: 201 })
   } catch (error) {
-    if (uploadedPathname) {
-      try {
-        await del(uploadedPathname)
-      } catch (cleanupError) {
-        console.error("[v0] Failed to clean up an unlinked listing photo", cleanupError)
-      }
-    }
+    await deleteListingImage(uploadedTarget)
     console.error("[v0] Owner listing creation failed", error)
     return errorResponse("We couldn't add this dress. Please try again.", 500)
   }

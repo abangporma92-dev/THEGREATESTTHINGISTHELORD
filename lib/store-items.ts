@@ -3,6 +3,7 @@ import "server-only"
 import { and, asc, desc, eq, inArray } from "drizzle-orm"
 import { type Availability, type Item, type RentalReview } from "@/lib/abang"
 import { db } from "@/lib/db"
+import { getListingImageSrc } from "@/lib/listing-images"
 import { maximumConcurrentRentals } from "@/lib/rental-availability"
 import { rentalRequests, rentalReviews, storeItems, userProfiles } from "@/lib/db/schema"
 
@@ -25,10 +26,7 @@ type CatalogRow = {
   isActive: boolean
 }
 
-function getCatalogImageSrc(pathname: string) {
-  if (pathname.startsWith("/") || /^https?:\/\//i.test(pathname)) return pathname
-  return `/api/store-items/image?pathname=${encodeURIComponent(pathname)}`
-}
+const getCatalogImageSrc = getListingImageSrc
 
 function toRentalReview(row: {
   id: string
@@ -166,13 +164,45 @@ export async function canOwnerManageStoreItem(ownerUserId: string, storeName: st
   return Boolean(ownedItem && ownedItem.storeName === storeName && ownedItem.isActive)
 }
 
+export type SaveStoreItemResult =
+  | { ok: true }
+  | { ok: false; reason: "not_owner" | "not_found" | "inactive" }
+  | { ok: false; reason: "reserved_stock"; requiredUnits: number }
+
+export function describeSaveStoreItemFailure(result: Exclude<SaveStoreItemResult, { ok: true }>, requestedUnits?: number) {
+  switch (result.reason) {
+    case "reserved_stock":
+      return `You can't lower stock to ${requestedUnits ?? 0}: pending or approved reservations already need ${result.requiredUnits} unit${result.requiredUnits === 1 ? "" : "s"} on the same dates. Keep at least ${result.requiredUnits}, or decline or complete those rentals first.`
+    case "inactive":
+      return "This listing was removed from your shop and can no longer be edited."
+    case "not_owner":
+      return "Only the owner of this shop can manage its dresses."
+    case "not_found":
+      return "This dress is not assigned to your store."
+  }
+}
+
+export async function getOwnerCreatedStoreItem(ownerUserId: string, itemId: string): Promise<Item | null> {
+  const [row] = await db
+    .select(catalogSelection)
+    .from(storeItems)
+    .where(and(eq(storeItems.id, itemId), eq(storeItems.ownerUserId, ownerUserId)))
+    .limit(1)
+  return row ? toCatalogItem(row, []) : null
+}
+
+export async function storeItemIdExists(itemId: string) {
+  const [row] = await db.select({ id: storeItems.id }).from(storeItems).where(eq(storeItems.id, itemId)).limit(1)
+  return Boolean(row)
+}
+
 export async function saveOwnerStoreItemChanges(
   ownerUserId: string,
   storeName: string,
   itemId: string,
   changes: OwnerStoreItemChanges,
-) {
-  return db.transaction(async (tx) => {
+): Promise<SaveStoreItemResult> {
+  return db.transaction(async (tx): Promise<SaveStoreItemResult> => {
     const [profile] = await tx
       .select({ accountType: userProfiles.accountType, storeName: userProfiles.storeName })
       .from(userProfiles)
@@ -180,7 +210,7 @@ export async function saveOwnerStoreItemChanges(
       .for("update")
       .limit(1)
 
-    if (profile?.accountType !== "owner" || profile.storeName !== storeName) return false
+    if (profile?.accountType !== "owner" || profile.storeName !== storeName) return { ok: false, reason: "not_owner" }
 
     const [ownedItem] = await tx
       .select({
@@ -193,7 +223,8 @@ export async function saveOwnerStoreItemChanges(
       .for("update")
       .limit(1)
 
-    if (!ownedItem || ownedItem.storeName !== storeName || !ownedItem.isActive) return false
+    if (!ownedItem || ownedItem.storeName !== storeName) return { ok: false, reason: "not_found" }
+    if (!ownedItem.isActive) return { ok: false, reason: "inactive" }
 
     if (typeof changes.inventoryCount === "number") {
       const commitments = await tx
@@ -203,7 +234,8 @@ export async function saveOwnerStoreItemChanges(
           eq(rentalRequests.itemId, itemId),
           inArray(rentalRequests.status, ["Pending Approval", "Approved"]),
         ))
-      if (maximumConcurrentRentals(commitments) > changes.inventoryCount) return false
+      const requiredUnits = maximumConcurrentRentals(commitments)
+      if (requiredUnits > changes.inventoryCount) return { ok: false, reason: "reserved_stock", requiredUnits }
     }
 
     const [updatedItem] = await tx
@@ -217,7 +249,7 @@ export async function saveOwnerStoreItemChanges(
       ))
       .returning({ id: storeItems.id })
 
-    return Boolean(updatedItem)
+    return updatedItem ? { ok: true } : { ok: false, reason: "inactive" }
   })
 }
 

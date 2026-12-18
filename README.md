@@ -107,7 +107,11 @@ There is no automated test script in `package.json` yet. Use the acceptance chec
 - Approval is limited to pending requests and preserves the existing message-before-approval requirement.
 - Status notifications use stable identifiers and are inserted in the same transaction as the status change.
 - Profile, listing, rental, chat, review, and notification operations verify the authenticated user and their role/participation on the server.
-- Private listing photos are served through an authenticated route; uploads require an exact trusted origin, owner authorization, an allowlisted image type, and a 4 MiB size limit.
+- Listing photo uploads require a trusted same-origin request, owner authorization, an allowlisted image type, and a 4 MiB size limit. The trusted origin is the exact configured/Vercel/v0 origin or the host the browser actually addressed (`x-forwarded-host`), so every domain attached to a deployment works without wildcards. Cross-site requests still fail with "This request did not come from the app."
+- Photos are stored with public Blob access when the connected store is public, and fall back to private access (served through the authenticated `/api/store-items/image` route) when the store is private.
+- The item catalog is revalidated with SWR every 10 seconds, on window focus, on reconnect, and after every owner change, so other devices receive new listings, photos, prices, stock, and availability from the database without a full page reload.
+- Listing creation, reservations, and messages carry a client-generated idempotency ID. A double-click or network retry of the same attempt returns the original record instead of creating a duplicate; a new attempt gets a new ID.
+- Reducing stock below existing approved or pending commitments returns a specific error naming the reservations that block the reduction, instead of a permission error.
 
 ## Phase 2 scope
 
