@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { StatusBadge } from "./ui"
 import type { AccountType, RentalRequest } from "@/lib/abang"
+import { isMessagingOpen } from "@/lib/rental-lifecycle"
 
 export function ChatScreen({
   requests,
@@ -153,7 +154,7 @@ export function ChatScreen({
                         )
                       })}
                     </div>
-                    {request.status === "Pending Approval" ? (
+                    {isMessagingOpen(request.status) ? (
                       <MessageComposer requestId={request.id} onSend={onSendMessage} />
                     ) : (
                       <p className="mt-3 text-center text-[10px] text-muted-foreground">This rental conversation is closed.</p>

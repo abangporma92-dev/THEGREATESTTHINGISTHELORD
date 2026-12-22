@@ -1,6 +1,21 @@
 import { sql } from "drizzle-orm"
 import { boolean, check, date, foreignKey, index, integer, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core"
 
+export const RENTAL_STATUS_VALUES = [
+  "Pending Approval",
+  "Approved",
+  "Ready for Pickup",
+  "Ongoing",
+  "Overdue",
+  "Returned",
+  "Clearance",
+  "Completed",
+  "Declined",
+  "Cancelled",
+] as const
+
+export const RETURN_CONDITION_VALUES = ["Good", "Minor Wear", "Damaged", "Incomplete"] as const
+
 export const userProfiles = pgTable("user_profiles", {
   userId: text("user_id").primaryKey(),
   accountType: text("account_type", { enum: ["individual", "owner"] }).notNull(),
@@ -25,12 +40,33 @@ export const rentalRequests = pgTable("rental_requests", {
   customerName: text("customer_name").notNull(),
   startDate: date("start_date", { mode: "string" }).notNull(),
   endDate: date("end_date", { mode: "string" }).notNull(),
-  status: text("status", { enum: ["Pending Approval", "Approved", "Returned", "Declined", "Completed"] })
-    .notNull()
-    .default("Pending Approval"),
+  status: text("status", { enum: RENTAL_STATUS_VALUES }).notNull().default("Pending Approval"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  approvedAt: timestamp("approved_at", { withTimezone: true }),
+  approvedByUserId: text("approved_by_user_id"),
+  readyForPickupAt: timestamp("ready_for_pickup_at", { withTimezone: true }),
+  readyByUserId: text("ready_by_user_id"),
+  pickedUpAt: timestamp("picked_up_at", { withTimezone: true }),
+  pickedUpByUserId: text("picked_up_by_user_id"),
+  returnDeadline: timestamp("return_deadline", { withTimezone: true }),
   returnedAt: timestamp("returned_at", { withTimezone: true }),
+  returnedByUserId: text("returned_by_user_id"),
+  overdueRecordedAt: timestamp("overdue_recorded_at", { withTimezone: true }),
+  returnCondition: text("return_condition", { enum: RETURN_CONDITION_VALUES }),
+  componentsComplete: boolean("components_complete"),
+  missingComponents: text("missing_components"),
+  damageDescription: text("damage_description"),
+  inspectionNotes: text("inspection_notes"),
+  rentableAfterInspection: boolean("rentable_after_inspection"),
+  inspectedAt: timestamp("inspected_at", { withTimezone: true }),
+  inspectedByUserId: text("inspected_by_user_id"),
+  clearedAt: timestamp("cleared_at", { withTimezone: true }),
+  clearedByUserId: text("cleared_by_user_id"),
   completedAt: timestamp("completed_at", { withTimezone: true }),
+  cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+  cancelledByUserId: text("cancelled_by_user_id"),
+  cancelledByRole: text("cancelled_by_role", { enum: ["renter", "owner"] }),
+  cancellationReason: text("cancellation_reason"),
   ownerArchivedAt: timestamp("owner_archived_at", { withTimezone: true }),
   ownerDeletedAt: timestamp("owner_deleted_at", { withTimezone: true }),
   renterChatArchivedAt: timestamp("renter_chat_archived_at", { withTimezone: true }),
@@ -39,8 +75,37 @@ export const rentalRequests = pgTable("rental_requests", {
   index("rental_requests_renter_user_id_idx").on(table.renterUserId),
   index("rental_requests_item_id_dates_idx").on(table.itemId, table.startDate, table.endDate),
   index("rental_requests_status_dates_idx").on(table.status, table.startDate, table.endDate),
-  check("rental_requests_status_check", sql`${table.status} IN ('Pending Approval', 'Approved', 'Declined', 'Returned', 'Completed')`),
+  index("rental_requests_status_deadline_idx").on(table.status, table.returnDeadline),
+  index("rental_requests_item_id_status_idx").on(table.itemId, table.status),
+  check(
+    "rental_requests_status_check",
+    sql`${table.status} IN ('Pending Approval', 'Approved', 'Ready for Pickup', 'Ongoing', 'Overdue', 'Returned', 'Clearance', 'Completed', 'Declined', 'Cancelled')`,
+  ),
   check("rental_requests_dates_valid", sql`${table.endDate} >= ${table.startDate}`),
+  check(
+    "rental_requests_return_condition_check",
+    sql`${table.returnCondition} IS NULL OR ${table.returnCondition} IN ('Good', 'Minor Wear', 'Damaged', 'Incomplete')`,
+  ),
+  check("rental_requests_cancelled_by_role_check", sql`${table.cancelledByRole} IS NULL OR ${table.cancelledByRole} IN ('renter', 'owner')`),
+])
+
+export const rentalStatusHistory = pgTable("rental_status_history", {
+  id: text("id").primaryKey(),
+  requestId: text("request_id").notNull(),
+  fromStatus: text("from_status"),
+  toStatus: text("to_status").notNull(),
+  changedByUserId: text("changed_by_user_id"),
+  changedByRole: text("changed_by_role", { enum: ["renter", "owner", "system"] }).notNull().default("system"),
+  note: text("note"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  index("rental_status_history_request_id_created_at_idx").on(table.requestId, table.createdAt),
+  foreignKey({
+    columns: [table.requestId],
+    foreignColumns: [rentalRequests.id],
+    name: "rental_status_history_request_id_fkey",
+  }).onDelete("restrict"),
+  check("rental_status_history_role_check", sql`${table.changedByRole} IN ('renter', 'owner', 'system')`),
 ])
 
 export const rentalMessages = pgTable("rental_messages", {
@@ -74,6 +139,7 @@ export const storeItems = pgTable("store_items", {
   videoPathname: text("video_pathname"),
   pricePerDay: integer("price_per_day").notNull(),
   inventoryCount: integer("inventory_count").notNull().default(1),
+  damagedCount: integer("damaged_count").notNull().default(0),
   availability: text("availability", { enum: ["Available", "Unavailable"] }).notNull().default("Available"),
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -83,6 +149,7 @@ export const storeItems = pgTable("store_items", {
   check("store_items_inventory_count_check", sql`${table.inventoryCount} BETWEEN 0 AND 1000`),
   check("store_items_price_per_day_check", sql`${table.pricePerDay} BETWEEN 50 AND 1000000`),
   check("store_items_availability_check", sql`${table.availability} IN ('Available', 'Unavailable')`),
+  check("store_items_damaged_count_check", sql`${table.damagedCount} >= 0 AND ${table.damagedCount} <= ${table.inventoryCount}`),
 ])
 
 export const rentalReviews = pgTable("rental_reviews", {
