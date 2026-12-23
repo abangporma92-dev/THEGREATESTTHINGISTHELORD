@@ -18,15 +18,19 @@ import {
   type ShopRatingSummary,
 } from "@/lib/abang"
 import {
-  completeRentalRequest,
+  cancelRentalRequest,
+  completeRentalClearance,
+  confirmRentalPickup,
   createRentalRequest,
-  markRentalReturned,
   markAllNotificationsRead,
+  markRentalReadyForPickup,
   submitRentalReview,
   markNotificationRead,
+  recordRentalReturn,
   refreshRentalOverview,
   sendRentalMessage,
   setRenterChatArchived,
+  submitReturnInspection,
   updateOwnerCompletedRentalHistory,
   updateRentalRequestStatus,
 } from "@/lib/rental-actions"
@@ -36,7 +40,7 @@ import { SignInScreen } from "@/components/abang/sign-in-screen"
 import { SearchScreen } from "@/components/abang/search-screen"
 import { SearchResultsScreen } from "@/components/abang/search-results-screen"
 import { DetailsScreen } from "@/components/abang/details-screen"
-import { OwnerScreen } from "@/components/abang/owner-screen"
+import { OwnerScreen, type ReturnInspectionInput } from "@/components/abang/owner-screen"
 import {
   OwnerItemsScreen,
   type NewStoreItemInput,
@@ -461,11 +465,58 @@ export function RentalApp({
     }
   }
 
-  async function handleMarkReturned(id: string): Promise<boolean> {
+  async function handleMarkReady(id: string): Promise<boolean> {
     setActionError("")
-
     try {
-      const result = await markRentalReturned(id)
+      const result = await markRentalReadyForPickup(id)
+      if (!result.success) {
+        setActionError(result.error)
+        return false
+      }
+      applyOverview(result.overview)
+      return true
+    } catch {
+      setActionError("We couldn't prepare this item for pickup. Please try again.")
+      return false
+    }
+  }
+
+  async function handleConfirmPickup(id: string): Promise<boolean> {
+    setActionError("")
+    try {
+      const result = await confirmRentalPickup(id)
+      if (!result.success) {
+        setActionError(result.error)
+        return false
+      }
+      applyOverview(result.overview)
+      return true
+    } catch {
+      setActionError("We couldn't confirm this pickup. Please try again.")
+      return false
+    }
+  }
+
+  async function handleCancel(id: string, reason: string): Promise<boolean> {
+    setActionError("")
+    try {
+      const result = await cancelRentalRequest(id, reason)
+      if (!result.success) {
+        setActionError(result.error)
+        return false
+      }
+      applyOverview(result.overview)
+      return true
+    } catch {
+      setActionError("We couldn't cancel this reservation. Please try again.")
+      return false
+    }
+  }
+
+  async function handleRecordReturn(id: string): Promise<boolean> {
+    setActionError("")
+    try {
+      const result = await recordRentalReturn(id)
       if (!result.success) {
         setActionError(result.error)
         return false
@@ -478,11 +529,26 @@ export function RentalApp({
     }
   }
 
-  async function handleCompleteRequest(id: string): Promise<boolean> {
+  async function handleSubmitInspection(id: string, inspection: ReturnInspectionInput): Promise<boolean> {
     setActionError("")
-
     try {
-      const result = await completeRentalRequest(id)
+      const result = await submitReturnInspection(id, inspection)
+      if (!result.success) {
+        setActionError(result.error)
+        return false
+      }
+      applyOverview(result.overview)
+      return true
+    } catch {
+      setActionError("We couldn't save the return inspection. Please try again.")
+      return false
+    }
+  }
+
+  async function handleCompleteClearance(id: string): Promise<boolean> {
+    setActionError("")
+    try {
+      const result = await completeRentalClearance(id, true)
       if (!result.success) {
         setActionError(result.error)
         return false
@@ -631,8 +697,12 @@ export function RentalApp({
           requests={visibleRequests}
           onApprove={(id) => updateStatus(id, "approve")}
           onDecline={(id) => updateStatus(id, "decline")}
-          onMarkReturned={handleMarkReturned}
-          onComplete={handleCompleteRequest}
+          onMarkReady={handleMarkReady}
+          onConfirmPickup={handleConfirmPickup}
+          onCancel={handleCancel}
+          onRecordReturn={handleRecordReturn}
+          onSubmitInspection={handleSubmitInspection}
+          onCompleteClearance={handleCompleteClearance}
           onUpdateCompletedRental={handleUpdateCompletedRental}
           onSubmitReview={handleSubmitReview}
           onSendMessage={handleSendMessage}
@@ -662,6 +732,7 @@ export function RentalApp({
       {screen === "status" ? (
         <StatusScreen
           request={activeRequest}
+          item={activeRequest ? items.find((entry) => entry.id === activeRequest.itemId) : undefined}
           justSubmitted={justSubmitted}
           onBackToItems={() => {
             const returnToHome = justSubmitted
@@ -670,6 +741,7 @@ export function RentalApp({
           }}
           onSendMessage={(text) => activeRequest ? handleSendMessage(activeRequest.id, text) : Promise.resolve(false)}
           onSubmitReview={handleSubmitReview}
+          onCancel={handleCancel}
         />
       ) : null}
 

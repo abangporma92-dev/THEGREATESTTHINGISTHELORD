@@ -45,7 +45,15 @@ export async function updateOwnerStoreItem(itemIdInput: unknown, changesInput: u
     }
 
     const values = getObject(changesInput)
-    const changes: Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">> = {}
+    const changes: Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">> & { damagedCount?: number } = {}
+
+    if ("damagedCount" in values) {
+      const damagedCount = values.damagedCount
+      if (typeof damagedCount !== "number" || !Number.isInteger(damagedCount) || damagedCount < 0 || damagedCount > 1_000) {
+        return { success: false as const, error: "Set damaged or unrentable units between 0 and 1,000 whole units." }
+      }
+      changes.damagedCount = damagedCount
+    }
 
     if ("pricePerDay" in values) {
       const price = values.pricePerDay

@@ -11,8 +11,14 @@ const statusFilters: Array<{ label: string; value: RentalStatus | "All" }> = [
   { label: "All", value: "All" },
   { label: "Pending", value: "Pending Approval" },
   { label: "Approved", value: "Approved" },
+  { label: "Ready", value: "Ready for Pickup" },
+  { label: "Ongoing", value: "Ongoing" },
+  { label: "Overdue", value: "Overdue" },
+  { label: "Returned", value: "Returned" },
+  { label: "Clearance", value: "Clearance" },
   { label: "Completed", value: "Completed" },
   { label: "Declined", value: "Declined" },
+  { label: "Cancelled", value: "Cancelled" },
 ]
 
 export function RentalsScreen({

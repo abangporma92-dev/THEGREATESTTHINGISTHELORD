@@ -80,8 +80,9 @@ See `.env.example` for safe placeholders only.
 - `BLOB_READ_WRITE_TOKEN` — supplied by the Vercel Blob integration
 - `NEON_AUTH_COOKIE_SECRET` — optional app cookie secret; if configured, use a random value at least 32 characters long
 - `APP_ORIGIN` — optional exact origin for a custom app domain not covered by Vercel's deployment environment
+- `APP_ORIGINS` — optional comma-separated list of additional exact origins (for example a new preview address) trusted for upload checks
 
-The application also recognizes the exact Vercel and v0 runtime origins for same-origin upload checks. Never commit `.env.local` or `.env.development.local`.
+Upload routes verify the browser `Origin` against the origin allowlist above, or against the host the browser actually addressed (the `Forwarded` host, `X-Forwarded-Host`, or `Host` header). The Vercel preview tunnel keeps the public preview address in the `Forwarded` header, so a preview URL change is handled by that header or by `APP_ORIGINS` without editing source code. Never commit `.env.local` or `.env.development.local`.
 
 ## Development and checks
 

@@ -62,9 +62,14 @@ const statusStyles: Record<string, string> = {
   Available: "bg-primary/10 text-primary ring-primary/20",
   "Pending Approval": "bg-amber-500/10 text-amber-700 ring-amber-500/20",
   Approved: "bg-emerald-500/10 text-emerald-700 ring-emerald-600/20",
+  "Ready for Pickup": "bg-teal-500/10 text-teal-700 ring-teal-600/20",
+  Ongoing: "bg-sky-500/10 text-sky-700 ring-sky-600/20",
+  Overdue: "bg-rose-500/10 text-rose-700 ring-rose-600/20",
   Returned: "bg-sky-500/10 text-sky-700 ring-sky-600/20",
+  Clearance: "bg-indigo-500/10 text-indigo-700 ring-indigo-600/20",
   Completed: "bg-primary/10 text-primary ring-primary/20",
   Declined: "bg-destructive/10 text-destructive ring-destructive/20",
+  Cancelled: "bg-muted text-muted-foreground ring-border",
   Unavailable: "bg-muted text-muted-foreground ring-border",
 }
 
