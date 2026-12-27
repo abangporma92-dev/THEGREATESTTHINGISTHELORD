@@ -147,7 +147,7 @@
   min-height: 0;
   flex: 1;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
   border: 1px solid rgb(20 24 22 / 5%);
   border-radius: 38px;
   background: #ffffff;

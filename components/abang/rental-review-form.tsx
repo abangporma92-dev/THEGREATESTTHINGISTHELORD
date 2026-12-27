@@ -11,12 +11,16 @@ export function RentalReviewForm({
   requestId,
   title,
   description,
+  commentLabel,
+  commentPlaceholder = "Share a helpful detail about your experience.",
   submitLabel,
   onSubmit,
 }: {
   requestId: string
   title: string
   description: string
+  commentLabel: string
+  commentPlaceholder?: string
   submitLabel: string
   onSubmit: (rating: number, comment: string) => Promise<ReviewActionResult>
 }) {
@@ -57,19 +61,25 @@ export function RentalReviewForm({
           {Array.from({ length: 5 }, (_, index) => {
             const value = index + 1
             return (
-              <label key={value} className="cursor-pointer">
+              <label
+                key={value}
+                className="relative inline-flex size-9 shrink-0 cursor-pointer items-center justify-center"
+              >
                 <input
                   type="radio"
                   name={`rating-${requestId}`}
                   value={value}
                   checked={rating === value}
-                  onChange={() => setRating(value)}
+                  onChange={() => {
+                    setRating(value)
+                    if (error) setError("")
+                  }}
                   aria-label={`${value} out of 5 stars`}
-                  className="peer sr-only"
+                  className="peer absolute inset-0 z-10 m-0 h-full w-full cursor-pointer opacity-0"
                 />
                 <span
                   className={cn(
-                    "grid size-9 place-items-center rounded-lg transition peer-focus-visible:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-ring",
+                    "pointer-events-none grid size-full place-items-center rounded-lg transition peer-focus-visible:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-ring",
                     rating >= value ? "text-amber-500" : "text-muted-foreground hover:text-amber-500",
                   )}
                 >
@@ -82,7 +92,7 @@ export function RentalReviewForm({
       </fieldset>
 
       <label htmlFor={`review-comment-${requestId}`} className="mt-3 block text-[11px] font-medium text-foreground">
-        Note for future renters (optional)
+        {commentLabel}
       </label>
       <textarea
         id={`review-comment-${requestId}`}
@@ -90,7 +100,7 @@ export function RentalReviewForm({
         onChange={(event) => setComment(event.target.value)}
         maxLength={1_000}
         rows={3}
-        placeholder="Share a helpful detail about your experience."
+        placeholder={commentPlaceholder}
         className="mt-1 w-full resize-y rounded-lg border border-input bg-card px-3 py-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
       />
       <p className="mt-1 text-right text-[9px] text-muted-foreground">{comment.length}/1,000</p>

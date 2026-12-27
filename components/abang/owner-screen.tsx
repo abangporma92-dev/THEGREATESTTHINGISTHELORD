@@ -485,6 +485,8 @@ export function OwnerScreen({
                       requestId={req.id}
                       title="Rate this renter"
                       description="Your feedback helps other store owners make informed decisions."
+                      commentLabel="Feedback about the renter (optional)"
+                      commentPlaceholder="Describe how the renter handled the item and the return."
                       submitLabel="Submit renter rating"
                       onSubmit={(rating, comment) => onSubmitReview(req.id, rating, comment)}
                     />

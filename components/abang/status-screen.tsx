@@ -280,6 +280,7 @@ export function StatusScreen({
               requestId={request.id}
               title="Review this dress"
               description="Share a helpful, honest note for the next renter."
+              commentLabel="Note for future renters (optional)"
               submitLabel="Submit item review"
               onSubmit={(rating, comment) => onSubmitReview(request.id, rating, comment)}
             />
