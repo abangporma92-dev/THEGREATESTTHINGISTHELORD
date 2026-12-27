@@ -126,6 +126,15 @@ export async function POST(request: NextRequest) {
       image: getListingImageSrc(image.storedValue),
       pricePerDay,
       reviews: [],
+      stock: {
+        total: inventoryCount,
+        availableNow: inventoryCount,
+        reservedUpcoming: 0,
+        rentedOut: 0,
+        overdue: 0,
+        inInspection: 0,
+        damaged: 0,
+      },
     }
 
     return NextResponse.json({ item }, { status: 201 })

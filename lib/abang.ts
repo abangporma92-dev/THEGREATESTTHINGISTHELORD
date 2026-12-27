@@ -11,7 +11,40 @@ export interface AccountProfileInput {
 
 export type Availability = "Available" | "Unavailable"
 
-export type RentalStatus = "Pending Approval" | "Approved" | "Returned" | "Declined" | "Completed"
+export type RentalStatus =
+  | "Pending Approval"
+  | "Approved"
+  | "Ready for Pickup"
+  | "Ongoing"
+  | "Overdue"
+  | "Returned"
+  | "Clearance"
+  | "Completed"
+  | "Declined"
+  | "Cancelled"
+
+export type ReturnCondition = "Good" | "Minor Wear" | "Damaged" | "Incomplete"
+
+export type RentalActorRole = "renter" | "owner" | "system"
+
+export interface RentalStatusEvent {
+  id: string
+  fromStatus: RentalStatus | null
+  toStatus: RentalStatus
+  changedByRole: RentalActorRole
+  note: string
+  createdAt: string
+}
+
+export interface ItemStockBreakdown {
+  total: number
+  availableNow: number
+  reservedUpcoming: number
+  rentedOut: number
+  overdue: number
+  inInspection: number
+  damaged: number
+}
 
 export type ReviewType = "item" | "renter"
 
@@ -67,6 +100,7 @@ export interface Item {
   /** Rental price per day, in Philippine pesos. */
   pricePerDay: number
   reviews: RentalReview[]
+  stock?: ItemStockBreakdown
 }
 
 export interface RentalRequest {
@@ -78,7 +112,27 @@ export interface RentalRequest {
   startDate: string
   endDate: string
   status: RentalStatus
+  /** Agreed return deadline (Asia/Manila end of endDate). */
+  returnDeadline: string | null
+  approvedAt: string | null
+  readyForPickupAt: string | null
+  pickedUpAt: string | null
   returnedAt: string | null
+  inspectedAt: string | null
+  clearedAt: string | null
+  completedAt: string | null
+  cancelledAt: string | null
+  cancelledByRole: "renter" | "owner" | null
+  cancellationReason: string
+  returnCondition: ReturnCondition | null
+  componentsComplete: boolean | null
+  missingComponents: string
+  damageDescription: string
+  inspectionNotes: string
+  rentableAfterInspection: boolean | null
+  /** Set for an overdue rental that overlaps another upcoming reservation for the same item. */
+  scheduleConflict: string | null
+  history: RentalStatusEvent[]
   ownerArchived: boolean
   chatArchived: boolean
   renterRatingAverage: number
@@ -193,8 +247,10 @@ export const ITEMS: Item[] = [
   },
 ]
 
-export function getItemAvailability(item: Pick<Item, "availability" | "inventoryCount">): Availability {
-  return item.availability === "Available" && item.inventoryCount > 0 ? "Available" : "Unavailable"
+export function getItemAvailability(item: Pick<Item, "availability" | "inventoryCount"> & { stock?: ItemStockBreakdown }): Availability {
+  if (item.availability !== "Available") return "Unavailable"
+  if (item.stock) return item.stock.total - item.stock.damaged > 0 ? "Available" : "Unavailable"
+  return item.inventoryCount > 0 ? "Available" : "Unavailable"
 }
 
 export function formatPrice(amount: number): string {

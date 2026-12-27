@@ -1,22 +1,81 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { Archive, ArchiveRestore, LoaderCircle, Star, Trash2 } from "lucide-react"
+import { AlertTriangle, Archive, ArchiveRestore, LoaderCircle, Star, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { NotificationCenter } from "./notification-center"
 import { StatusBadge } from "./ui"
 import { RentalReviewForm } from "./rental-review-form"
-import { formatDateRange, type Notification, type RentalRequest } from "@/lib/abang"
+import { formatDateRange, type Notification, type RentalRequest, type RentalStatus, type ReturnCondition } from "@/lib/abang"
+import {
+  RETURN_CONDITION_LABELS,
+  RETURN_CONDITIONS,
+  formatManilaDate,
+  formatManilaDateTime,
+  isMessagingOpen,
+} from "@/lib/rental-lifecycle"
 
 type ReviewSubmitResult = { success: true } | { success: false; error: string }
+
+export type ReturnInspectionInput = {
+  condition: ReturnCondition
+  componentsComplete: boolean
+  missingComponents: string
+  damageDescription: string
+  notes: string
+  rentable: boolean
+}
+
+type FilterKey =
+  | "active"
+  | "Pending Approval"
+  | "Approved"
+  | "Ready for Pickup"
+  | "Ongoing"
+  | "Overdue"
+  | "Returned"
+  | "Clearance"
+  | "Completed"
+  | "closed"
+  | "archived"
+
+const CLOSED_STATUSES: RentalStatus[] = ["Declined", "Cancelled"]
+
+const FILTERS: Array<{ key: FilterKey; label: string }> = [
+  { key: "active", label: "All active" },
+  { key: "Pending Approval", label: "Pending Requests" },
+  { key: "Approved", label: "Approved Reservations" },
+  { key: "Ready for Pickup", label: "Ready for Pickup" },
+  { key: "Ongoing", label: "Ongoing Rentals" },
+  { key: "Overdue", label: "Overdue Rentals" },
+  { key: "Returned", label: "Returned Items" },
+  { key: "Clearance", label: "Awaiting Clearance" },
+  { key: "Completed", label: "Completed Rentals" },
+  { key: "closed", label: "Declined & Cancelled" },
+  { key: "archived", label: "Archived" },
+]
+
+type ConfirmationKind = "pickup" | "return" | "cancel" | "clearance" | "delete"
+
+function matchesFilter(request: RentalRequest, filter: FilterKey) {
+  if (filter === "archived") return request.ownerArchived && request.status === "Completed"
+  if (request.ownerArchived && request.status === "Completed") return false
+  if (filter === "active") return !CLOSED_STATUSES.includes(request.status) && request.status !== "Completed"
+  if (filter === "closed") return CLOSED_STATUSES.includes(request.status)
+  return request.status === filter
+}
 
 export function OwnerScreen({
   requests,
   onApprove,
   onDecline,
-  onMarkReturned,
-  onComplete,
+  onMarkReady,
+  onConfirmPickup,
+  onCancel,
+  onRecordReturn,
+  onSubmitInspection,
+  onCompleteClearance,
   onUpdateCompletedRental,
   onSubmitReview,
   onSendMessage,
@@ -30,22 +89,26 @@ export function OwnerScreen({
   onMarkAllNotificationsRead: () => void | Promise<void>
   onApprove: (id: string) => Promise<boolean>
   onDecline: (id: string) => Promise<boolean>
-  onMarkReturned: (id: string) => Promise<boolean>
-  onComplete: (id: string) => Promise<boolean>
+  onMarkReady: (id: string) => Promise<boolean>
+  onConfirmPickup: (id: string) => Promise<boolean>
+  onCancel: (id: string, reason: string) => Promise<boolean>
+  onRecordReturn: (id: string) => Promise<boolean>
+  onSubmitInspection: (id: string, inspection: ReturnInspectionInput) => Promise<boolean>
+  onCompleteClearance: (id: string) => Promise<boolean>
   onUpdateCompletedRental: (id: string, action: "archive" | "restore" | "delete") => Promise<boolean>
   onSubmitReview: (requestId: string, rating: number, comment: string) => Promise<ReviewSubmitResult>
   onSendMessage: (id: string, text: string) => Promise<boolean>
 }) {
-  const [confirmation, setConfirmation] = useState<{ kind: "return" | "complete" | "delete"; request: RentalRequest } | null>(null)
+  const [filter, setFilter] = useState<FilterKey>("active")
+  const [confirmation, setConfirmation] = useState<{ kind: ConfirmationKind; request: RentalRequest } | null>(null)
+  const [cancelReason, setCancelReason] = useState("")
   const [isConfirming, setIsConfirming] = useState(false)
-  const [showArchived, setShowArchived] = useState(false)
   const [pendingStatusId, setPendingStatusId] = useState<string | null>(null)
-  const [pendingHistoryId, setPendingHistoryId] = useState<string | null>(null)
+  const [pendingActionId, setPendingActionId] = useState<string | null>(null)
   const confirmationDialogRef = useRef<HTMLDialogElement>(null)
-  const activeRequests = requests.filter((request) => !request.ownerArchived)
-  const archivedRequests = requests.filter((request) => request.ownerArchived && request.status === "Completed")
-  const visibleRequests = requests.filter((request) => request.ownerArchived === showArchived)
-  const pendingCount = activeRequests.filter((request) => request.status === "Pending Approval").length
+
+  const visibleRequests = requests.filter((request) => matchesFilter(request, filter))
+  const pendingCount = requests.filter((request) => !request.ownerArchived && request.status === "Pending Approval").length
 
   useEffect(() => {
     const dialog = confirmationDialogRef.current
@@ -54,16 +117,28 @@ export function OwnerScreen({
     if (!confirmation && dialog.open) dialog.close()
   }, [confirmation])
 
+  useEffect(() => {
+    if (!confirmation) setCancelReason("")
+  }, [confirmation])
+
   async function confirmRequestAction() {
     if (!confirmation || isConfirming) return
+    if (confirmation.kind === "cancel" && cancelReason.trim().length < 3) return
     setIsConfirming(true)
-    const completed = confirmation.kind === "return"
-      ? await onMarkReturned(confirmation.request.id)
-      : confirmation.kind === "complete"
-        ? await onComplete(confirmation.request.id)
-        : await onUpdateCompletedRental(confirmation.request.id, "delete")
-    setIsConfirming(false)
-    if (completed) confirmationDialogRef.current?.close()
+    try {
+      const completed =
+        confirmation.kind === "pickup" ? await onConfirmPickup(confirmation.request.id)
+          : confirmation.kind === "return" ? await onRecordReturn(confirmation.request.id)
+            : confirmation.kind === "cancel" ? await onCancel(confirmation.request.id, cancelReason.trim())
+              : confirmation.kind === "clearance" ? await onCompleteClearance(confirmation.request.id)
+                : await onUpdateCompletedRental(confirmation.request.id, "delete")
+      if (completed) {
+        setConfirmation(null)
+        confirmationDialogRef.current?.close()
+      }
+    } finally {
+      setIsConfirming(false)
+    }
   }
 
   async function updateRequestStatus(requestId: string, decision: "approve" | "decline") {
@@ -76,13 +151,13 @@ export function OwnerScreen({
     }
   }
 
-  async function updateCompletedHistory(requestId: string, action: "archive" | "restore") {
-    if (pendingHistoryId) return
-    setPendingHistoryId(requestId)
+  async function runSingleAction(requestId: string, action: () => Promise<boolean>) {
+    if (pendingActionId) return
+    setPendingActionId(requestId)
     try {
-      await onUpdateCompletedRental(requestId, action)
+      await action()
     } finally {
-      setPendingHistoryId(null)
+      setPendingActionId(null)
     }
   }
 
@@ -95,10 +170,10 @@ export function OwnerScreen({
       <header className="mb-5 flex flex-wrap items-start justify-between gap-3 sm:mb-6">
         <div className="min-w-0 flex-1">
           <h1 className="text-xl font-semibold leading-tight tracking-tight text-foreground sm:text-2xl">
-            Rental requests
+            Rental management
           </h1>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground sm:text-sm">
-            {showArchived ? "Completed rentals you have archived." : "Review and approve incoming dress rental requests."}
+            Track every reservation from approval through pickup, return inspection, clearance, and completion.
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -107,68 +182,58 @@ export function OwnerScreen({
             onMarkRead={onMarkNotificationRead}
             onMarkAllRead={onMarkAllNotificationsRead}
           />
-          {!showArchived ? (
-            <span className="rounded-full bg-primary/10 px-2.5 py-1 text-[10px] font-semibold text-primary sm:px-3 sm:text-sm">
-              {pendingCount} pending
-            </span>
-          ) : null}
+          <span className="rounded-full bg-primary/10 px-2.5 py-1 text-[10px] font-semibold text-primary sm:px-3 sm:text-sm">
+            {pendingCount} pending
+          </span>
         </div>
       </header>
 
-      <div className="mb-4 flex gap-1 rounded-xl bg-muted p-1" role="group" aria-label="Rental history view">
-        {[{ archived: false, label: "Active" }, { archived: true, label: "Archived" }].map((view) => (
-          <button
-            key={view.label}
-            type="button"
-            aria-pressed={showArchived === view.archived}
-            onClick={() => setShowArchived(view.archived)}
-            className={cn(
-              "flex-1 rounded-lg px-3 py-2 text-xs font-semibold transition-colors",
-              showArchived === view.archived ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {view.label} <span className="opacity-70">({view.archived ? archivedRequests.length : activeRequests.length})</span>
-          </button>
-        ))}
+      <div className="mb-4 flex gap-1.5 overflow-x-auto pb-1" role="group" aria-label="Filter rentals by lifecycle stage">
+        {FILTERS.map((option) => {
+          const count = requests.filter((request) => matchesFilter(request, option.key)).length
+          const active = filter === option.key
+          return (
+            <button
+              key={option.key}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setFilter(option.key)}
+              className={cn(
+                "shrink-0 rounded-full border px-3 py-1.5 text-[10px] font-semibold transition-colors",
+                active
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border bg-card text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {option.label} <span className="opacity-70">({count})</span>
+            </button>
+          )
+        })}
       </div>
 
       {visibleRequests.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-border bg-card p-10 text-center">
-          <p className="text-sm font-medium text-foreground">
-            {showArchived ? "No archived rentals" : requests.length === 0 ? "No rental requests yet" : "No active rentals"}
-          </p>
+          <p className="text-sm font-medium text-foreground">Nothing in this section</p>
           <p className="mt-1 text-sm text-muted-foreground">
-            {showArchived
-              ? "Completed rentals you archive will appear here."
-              : requests.length === 0
-                ? "Requests submitted by customers will appear here."
-                : "Archived completed rentals are kept out of the active list."}
+            {requests.length === 0
+              ? "Requests submitted by customers will appear here."
+              : "Rentals will appear here as they move through the lifecycle."}
           </p>
         </div>
       ) : (
         <ul className="flex flex-col gap-4">
           {visibleRequests.map((req) => (
-            <li
-              key={req.id}
-              className="min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-5"
-            >
+            <li key={req.id} className="min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <h2 className="break-words font-semibold text-card-foreground">
-                    {req.itemName}
-                  </h2>
+                  <h2 className="break-words font-semibold text-card-foreground">{req.itemName}</h2>
                   <p className="text-sm text-muted-foreground">{req.store}</p>
                 </div>
                 <StatusBadge status={req.status} />
               </div>
 
               <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
-                <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/60 px-3 py-2 sm:block sm:space-y-0.5">
-                  <dt className="text-muted-foreground">Customer</dt>
-                  <dd className="break-words font-medium text-foreground">
-                    {req.customerName}
-                  </dd>
-                </div>
+                <InfoCell label="Customer" value={req.customerName} />
                 <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/60 px-3 py-2 sm:block sm:space-y-0.5">
                   <dt className="text-muted-foreground">Renter rating</dt>
                   <dd className="flex items-center gap-1.5 break-words font-medium text-foreground">
@@ -181,18 +246,87 @@ export function OwnerScreen({
                     ) : "No ratings yet"}
                   </dd>
                 </div>
-                <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/60 px-3 py-2 sm:block sm:space-y-0.5">
-                  <dt className="text-muted-foreground">Rental period</dt>
-                  <dd className="break-words font-medium text-foreground">
-                    {formatDateRange(req.startDate, req.endDate)}
-                  </dd>
-                </div>
+                <InfoCell label="Rental period" value={formatDateRange(req.startDate, req.endDate)} />
+                <InfoCell
+                  label="Return deadline"
+                  value={req.returnDeadline ? `${formatManilaDate(req.returnDeadline)} · 11:59 PM Manila` : formatManilaDate(req.endDate)}
+                />
+                {req.approvedAt ? <InfoCell label="Approved" value={formatManilaDateTime(req.approvedAt)} /> : null}
+                {req.readyForPickupAt ? <InfoCell label="Ready for pickup" value={formatManilaDateTime(req.readyForPickupAt)} /> : null}
+                {req.pickedUpAt ? <InfoCell label="Actual pickup" value={formatManilaDateTime(req.pickedUpAt)} /> : null}
+                {req.returnedAt ? <InfoCell label="Actual return" value={formatManilaDateTime(req.returnedAt)} /> : null}
+                {req.clearedAt ? <InfoCell label="Cleared" value={formatManilaDateTime(req.clearedAt)} /> : null}
               </dl>
 
+              {req.status === "Overdue" ? (
+                <div className="mt-4 rounded-xl border border-rose-500/25 bg-rose-500/5 p-3">
+                  <p className="flex items-center gap-1.5 text-xs font-semibold text-rose-700">
+                    <AlertTriangle aria-hidden="true" className="size-3.5" />
+                    Overdue · item is still outside the shop
+                  </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                    The return deadline passed on {formatManilaDate(req.returnDeadline)}. This unit stays unavailable and counted as overdue until it is physically returned.
+                  </p>
+                  {req.scheduleConflict ? (
+                    <p className="mt-2 rounded-lg bg-card px-3 py-2 text-[11px] font-medium text-rose-700">
+                      Conflict alert: this overdue unit overlaps an upcoming reservation ({req.scheduleConflict}). Resolve the conflict with the renter before that pickup — the reservation was not changed automatically.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {req.status === "Cancelled" ? (
+                <div className="mt-4 rounded-xl border border-border bg-muted/60 p-3">
+                  <p className="text-xs font-semibold text-foreground">
+                    Cancelled by {req.cancelledByRole === "renter" ? "renter" : "shop"}{req.cancelledAt ? ` on ${formatManilaDateTime(req.cancelledAt)}` : ""}
+                  </p>
+                  {req.cancellationReason ? (
+                    <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">Reason: {req.cancellationReason}</p>
+                  ) : null}
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">The inventory commitment for this reservation was released.</p>
+                </div>
+              ) : null}
+
+              {req.returnCondition ? (
+                <div className="mt-4 rounded-xl border border-border bg-background/60 p-3">
+                  <p className="text-xs font-semibold text-foreground">Return inspection summary</p>
+                  <dl className="mt-2 grid gap-2 text-[11px] sm:grid-cols-2">
+                    <SummaryCell label="Condition" value={RETURN_CONDITION_LABELS[req.returnCondition]} />
+                    <SummaryCell
+                      label="Components"
+                      value={req.componentsComplete === null ? "—" : req.componentsComplete ? "Complete" : `Missing: ${req.missingComponents || "not listed"}`}
+                    />
+                    <SummaryCell
+                      label="Fit to rent again"
+                      value={req.rentableAfterInspection === null ? "Pending" : req.rentableAfterInspection ? "Yes — returns to available stock after clearance" : "No — stays unavailable as damaged stock"}
+                    />
+                    {req.inspectedAt ? <SummaryCell label="Inspected" value={formatManilaDateTime(req.inspectedAt)} /> : null}
+                    {req.damageDescription ? <SummaryCell label="Damage" value={req.damageDescription} wide /> : null}
+                    {req.inspectionNotes ? <SummaryCell label="Notes" value={req.inspectionNotes} wide /> : null}
+                  </dl>
+                </div>
+              ) : null}
+
+              {req.history.length > 0 ? (
+                <details className="mt-4 rounded-xl border border-border bg-background/60 p-3">
+                  <summary className="cursor-pointer text-xs font-semibold text-foreground">Status history ({req.history.length})</summary>
+                  <ol className="mt-2 flex flex-col gap-2">
+                    {req.history.map((event) => (
+                      <li key={event.id} className="text-[11px] leading-relaxed text-muted-foreground">
+                        <span className="font-semibold text-foreground">{event.toStatus}</span>
+                        {" · "}
+                        {formatManilaDateTime(event.createdAt)}
+                        {" · "}
+                        {event.changedByRole === "system" ? "System" : event.changedByRole === "owner" ? "Shop owner" : "Renter"}
+                        {event.note ? ` — ${event.note}` : ""}
+                      </li>
+                    ))}
+                  </ol>
+                </details>
+              ) : null}
+
               <div className="mt-4 rounded-xl border border-border bg-background/60 p-3">
-                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  Messages with renter
-                </p>
+                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Messages with renter</p>
                 <div className="mt-2 space-y-2">
                   {req.messages.length === 0 ? (
                     <p className="text-sm text-muted-foreground">Ask a question before approving.</p>
@@ -203,7 +337,7 @@ export function OwnerScreen({
                     </div>
                   ))}
                 </div>
-                {req.status !== "Declined" && req.status !== "Completed" ? (
+                {isMessagingOpen(req.status) ? (
                   <MessageComposer requestId={req.id} onSend={(text) => onSendMessage(req.id, text)} />
                 ) : null}
               </div>
@@ -216,14 +350,10 @@ export function OwnerScreen({
                     onClick={() => void updateRequestStatus(req.id, "approve")}
                     disabled={pendingStatusId !== null || req.messages.length === 0}
                     aria-busy={pendingStatusId === req.id}
-                    title={
-                      req.messages.length === 0
-                        ? "Send or receive a message before approving"
-                        : undefined
-                    }
+                    title={req.messages.length === 0 ? "Send or receive a message before approving" : undefined}
                   >
                     {pendingStatusId === req.id ? <LoaderCircle data-icon="inline-start" aria-hidden="true" className="animate-spin" /> : null}
-                    {pendingStatusId === req.id ? "Approving..." : req.messages.length === 0 ? "Message renter first" : "Approve"}
+                    {pendingStatusId === req.id ? "Approving..." : req.messages.length === 0 ? "Message renter first" : "Approve request"}
                   </Button>
                   <Button
                     size="lg"
@@ -234,14 +364,73 @@ export function OwnerScreen({
                     aria-busy={pendingStatusId === req.id}
                   >
                     {pendingStatusId === req.id ? <LoaderCircle data-icon="inline-start" aria-hidden="true" className="animate-spin" /> : null}
-                    {pendingStatusId === req.id ? "Declining..." : "Decline"}
+                    {pendingStatusId === req.id ? "Declining..." : "Decline request"}
                   </Button>
                 </div>
               ) : req.status === "Approved" ? (
                 <div className="mt-4 rounded-xl bg-secondary/60 p-3">
-                  <p className="text-xs font-semibold text-foreground">Rental is active</p>
+                  <p className="text-xs font-semibold text-foreground">Reservation approved · not yet handed over</p>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    When the dress is physically back, record its return date. You&apos;ll confirm the item condition before the rental is completed.
+                    The item is reserved for these dates. Prepare it for pickup when it is ready for collection. Use Cancel Reservation if the booking cannot proceed.
+                  </p>
+                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="sm:flex-1"
+                      onClick={() => void runSingleAction(req.id, () => onMarkReady(req.id))}
+                      disabled={pendingActionId !== null}
+                      aria-busy={pendingActionId === req.id}
+                    >
+                      {pendingActionId === req.id ? <LoaderCircle data-icon="inline-start" aria-hidden="true" className="animate-spin" /> : null}
+                      {pendingActionId === req.id ? "Updating..." : "Prepare for pickup"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="sm:flex-1"
+                      onClick={() => setConfirmation({ kind: "cancel", request: req })}
+                      disabled={pendingActionId !== null}
+                    >
+                      Cancel reservation
+                    </Button>
+                  </div>
+                </div>
+              ) : req.status === "Ready for Pickup" ? (
+                <div className="mt-4 rounded-xl border border-teal-500/25 bg-teal-500/5 p-3">
+                  <p className="text-xs font-semibold text-foreground">Ready for pickup · waiting for collection</p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                    The renter was notified. Confirm pickup only when the renter physically receives the item; that moves the rental to Ongoing and records the actual pickup time.
+                  </p>
+                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="sm:flex-1"
+                      onClick={() => setConfirmation({ kind: "pickup", request: req })}
+                    >
+                      Confirm item pickup
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="sm:flex-1"
+                      onClick={() => setConfirmation({ kind: "cancel", request: req })}
+                    >
+                      Cancel reservation
+                    </Button>
+                  </div>
+                </div>
+              ) : req.status === "Ongoing" || req.status === "Overdue" ? (
+                <div className={cn("mt-4 rounded-xl p-3", req.status === "Overdue" ? "border border-rose-500/25 bg-rose-500/5" : "bg-secondary/60")}>
+                  <p className="text-xs font-semibold text-foreground">
+                    {req.status === "Overdue" ? "Overdue · record the return when it arrives" : "Rental in progress"}
+                  </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                    {req.pickedUpAt ? `Picked up ${formatManilaDateTime(req.pickedUpAt)}. ` : ""}
+                    Record the return when the item is physically back. You will inspect its condition before clearance.
                   </p>
                   <Button
                     type="button"
@@ -253,25 +442,41 @@ export function OwnerScreen({
                   </Button>
                 </div>
               ) : req.status === "Returned" ? (
-                <div className="mt-4 rounded-xl border border-sky-500/20 bg-sky-500/5 p-3">
-                  <p className="text-xs font-semibold text-foreground">Return recorded</p>
+                <div className="mt-4 rounded-xl border border-sky-500/25 bg-sky-500/5 p-3">
+                  <p className="text-xs font-semibold text-foreground">Returned item · inspect its condition</p>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    Returned {req.returnedAt ? formatReturnDate(req.returnedAt) : "today"}. Confirm the dress condition to finish this rental.
+                    Returned {req.returnedAt ? formatManilaDateTime(req.returnedAt) : "just now"}. The unit stays inside the shop and unavailable until you complete the inspection and clearance.
+                  </p>
+                  <ReturnInspectionForm
+                    key={req.id}
+                    pending={pendingActionId === req.id}
+                    onSubmit={(inspection) => runSingleAction(req.id, () => onSubmitInspection(req.id, inspection))}
+                  />
+                </div>
+              ) : req.status === "Clearance" ? (
+                <div className="mt-4 rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-3">
+                  <p className="text-xs font-semibold text-foreground">Awaiting clearance</p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                    {req.rentableAfterInspection === false
+                      ? "The item was inspected and marked not fit to rent. Completing clearance will keep one unit in damaged stock and unavailable for future bookings."
+                      : "The item was inspected and marked fit to rent. Completing clearance closes the rental and releases the unit back to available stock."}
                   </p>
                   <Button
                     type="button"
                     size="sm"
                     className="mt-3 w-full"
-                    onClick={() => setConfirmation({ kind: "complete", request: req })}
+                    onClick={() => setConfirmation({ kind: "clearance", request: req })}
                   >
-                    Confirm condition &amp; complete
+                    Confirm clearance &amp; complete rental
                   </Button>
                 </div>
               ) : req.status === "Completed" ? (
                 <div className="mt-4 rounded-xl border border-primary/20 bg-primary/5 p-3">
                   <p className="text-xs font-semibold text-foreground">Rental completed</p>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    Review the renter to share feedback with other shop owners.
+                    {req.rentableAfterInspection === false
+                      ? "The returned unit was marked not fit to rent and remains in damaged stock."
+                      : "The rental is closed and the fit unit was released back to available stock."}
                   </p>
                   {req.renterReviewSubmitted ? (
                     <p role="status" className="mt-3 text-xs font-medium text-primary">Renter review submitted.</p>
@@ -289,34 +494,36 @@ export function OwnerScreen({
                       type="button"
                       variant="outline"
                       className="sm:flex-1"
-                      onClick={() => void updateCompletedHistory(req.id, showArchived ? "restore" : "archive")}
-                      disabled={pendingHistoryId !== null}
-                      aria-busy={pendingHistoryId === req.id}
+                      onClick={() => void runSingleAction(req.id, () => onUpdateCompletedRental(req.id, req.ownerArchived ? "restore" : "archive"))}
+                      disabled={pendingActionId !== null}
+                      aria-busy={pendingActionId === req.id}
                     >
-                      {pendingHistoryId === req.id ? (
+                      {pendingActionId === req.id ? (
                         <LoaderCircle data-icon="inline-start" aria-hidden="true" className="animate-spin" />
-                      ) : showArchived ? (
+                      ) : req.ownerArchived ? (
                         <ArchiveRestore data-icon="inline-start" aria-hidden="true" />
                       ) : (
                         <Archive data-icon="inline-start" aria-hidden="true" />
                       )}
-                      {pendingHistoryId === req.id ? "Updating..." : showArchived ? "Restore rental" : "Archive rental"}
+                      {pendingActionId === req.id ? "Updating..." : req.ownerArchived ? "Restore rental" : "Archive rental"}
                     </Button>
                     <Button
                       type="button"
                       variant="destructive"
                       className="sm:flex-1"
                       onClick={() => setConfirmation({ kind: "delete", request: req })}
-                      disabled={pendingHistoryId !== null}
+                      disabled={pendingActionId !== null}
                     >
                       <Trash2 data-icon="inline-start" aria-hidden="true" />
                       Delete from my history
                     </Button>
                   </div>
                 </div>
-              ) : (
-                <p className="mt-4 text-sm text-muted-foreground">This request was declined.</p>
-              )}
+              ) : req.status === "Declined" ? (
+                <p className="mt-4 text-sm text-muted-foreground">
+                  This request was declined. It never moved to pickup and did not hold any inventory.
+                </p>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -334,41 +541,69 @@ export function OwnerScreen({
         {confirmation ? (
           <div className="p-4 sm:p-5">
             <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
-              {confirmation.kind === "return"
-                ? "Return step 1 of 2"
-                : confirmation.kind === "complete"
-                  ? "Return step 2 of 2"
-                  : "History cleanup"}
+              {confirmation.kind === "pickup" ? "Pickup confirmation"
+                : confirmation.kind === "return" ? "Return confirmation"
+                  : confirmation.kind === "cancel" ? "Cancel before pickup"
+                    : confirmation.kind === "clearance" ? "Clearance confirmation"
+                      : "History cleanup"}
             </p>
             <h2 id="rental-confirmation-title" className="mt-1 text-lg font-semibold tracking-tight">
-              {confirmation.kind === "return"
-                ? "Record this item as returned?"
-                : confirmation.kind === "complete"
-                  ? "Complete this rental?"
-                  : "Delete this rental from your history?"}
+              {confirmation.kind === "pickup" ? "Confirm the renter collected this item?"
+                : confirmation.kind === "return" ? "Record this item as returned?"
+                  : confirmation.kind === "cancel" ? "Cancel this reservation?"
+                    : confirmation.kind === "clearance" ? "Complete this rental after clearance?"
+                      : "Delete this rental from your history?"}
             </h2>
             <p id="rental-confirmation-description" className="mt-2 text-sm leading-relaxed text-muted-foreground">
-              {confirmation.kind === "return"
-                ? `Confirm that ${confirmation.request.itemName} is physically back. The return is classified using the agreed end date; you will inspect its condition before completion.`
-                : confirmation.kind === "complete"
-                  ? `Confirm that ${confirmation.request.itemName} has been inspected and the return is accepted. This cannot be undone.`
-                  : `This removes ${confirmation.request.itemName} from your shop history only. The customer's rental record, messages, and feedback remain intact.`}
+              {confirmation.kind === "pickup"
+                ? `Confirm that the renter physically received ${confirmation.request.itemName}. The rental will move to Ongoing, the actual pickup time will be recorded, and the unit will be counted as currently rented.`
+                : confirmation.kind === "return"
+                  ? `Confirm that ${confirmation.request.itemName} is physically back in the shop. The actual return date and time will be recorded and the item will move to inspection. It stays unavailable until clearance.`
+                  : confirmation.kind === "cancel"
+                    ? `This cancels ${confirmation.request.itemName} before pickup. Reserved inventory will be released and the renter will be notified. This cannot be undone.`
+                    : confirmation.kind === "clearance"
+                      ? confirmation.request.rentableAfterInspection === false
+                        ? `You confirmed ${confirmation.request.itemName} is not fit to rent. Completing clearance will close the rental and add one unit to damaged stock so it stays unavailable.`
+                        : `You confirmed ${confirmation.request.itemName} is fit to rent. Completing clearance will close the rental and release the unit back to available stock.`
+                      : `This removes ${confirmation.request.itemName} from your shop history only. The customer's rental record, messages, and feedback remain intact.`}
             </p>
+            {confirmation.kind === "cancel" ? (
+              <label htmlFor="owner-cancel-reason" className="mt-4 block text-xs font-medium text-foreground">
+                Cancellation reason
+                <textarea
+                  id="owner-cancel-reason"
+                  required
+                  minLength={3}
+                  maxLength={500}
+                  rows={3}
+                  value={cancelReason}
+                  onChange={(event) => setCancelReason(event.target.value)}
+                  placeholder="For example, the item is unavailable for those dates."
+                  className="mt-1.5 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-sm leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                />
+              </label>
+            ) : null}
             <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <Button type="button" variant="outline" className="w-full sm:w-auto" onClick={() => confirmationDialogRef.current?.close()} disabled={isConfirming}>
-                Cancel
+                Keep as is
               </Button>
-              <Button type="button" className="w-full sm:w-auto" onClick={() => void confirmRequestAction()} disabled={isConfirming}>
+              <Button
+                type="button"
+                variant={confirmation.kind === "cancel" || confirmation.kind === "delete" ? "destructive" : "default"}
+                className="w-full sm:w-auto"
+                onClick={() => void confirmRequestAction()}
+                disabled={isConfirming || (confirmation.kind === "cancel" && cancelReason.trim().length < 3)}
+              >
                 {isConfirming ? (
                   <>
                     <LoaderCircle data-icon="inline-start" aria-hidden="true" className="animate-spin" />
                     Saving...
                   </>
-                ) : confirmation.kind === "return"
-                  ? "Confirm item returned"
-                  : confirmation.kind === "complete"
-                    ? "Confirm and complete"
-                    : "Delete from my history"}
+                ) : confirmation.kind === "pickup" ? "Confirm pickup"
+                  : confirmation.kind === "return" ? "Confirm item returned"
+                    : confirmation.kind === "cancel" ? "Cancel reservation"
+                      : confirmation.kind === "clearance" ? "Confirm and complete"
+                        : "Delete from my history"}
               </Button>
             </div>
           </div>
@@ -378,11 +613,161 @@ export function OwnerScreen({
   )
 }
 
-function formatReturnDate(value: string) {
-  return new Intl.DateTimeFormat("en-PH", {
-    timeZone: "Asia/Manila",
-    dateStyle: "medium",
-  }).format(new Date(value))
+function InfoCell({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/60 px-3 py-2 sm:block sm:space-y-0.5">
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="break-words font-medium text-foreground">{value}</dd>
+    </div>
+  )
+}
+
+function SummaryCell({ label, value, wide = false }: { label: string; value: string; wide?: boolean }) {
+  return (
+    <div className={cn("rounded-lg bg-muted/60 px-3 py-2", wide && "sm:col-span-2")}>
+      <dt className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{label}</dt>
+      <dd className="mt-0.5 break-words text-xs font-medium text-foreground">{value}</dd>
+    </div>
+  )
+}
+
+function ReturnInspectionForm({
+  pending,
+  onSubmit,
+}: {
+  pending: boolean
+  onSubmit: (inspection: ReturnInspectionInput) => Promise<boolean | void>
+}) {
+  const [condition, setCondition] = useState<ReturnCondition>("Good")
+  const [componentsComplete, setComponentsComplete] = useState(true)
+  const [missingComponents, setMissingComponents] = useState("")
+  const [damageDescription, setDamageDescription] = useState("")
+  const [notes, setNotes] = useState("")
+  const [rentable, setRentable] = useState(true)
+  const [error, setError] = useState("")
+
+  const damagedOrIncomplete = condition === "Damaged" || condition === "Incomplete" || !componentsComplete
+  const effectiveRentable = damagedOrIncomplete ? false : rentable
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (pending) return
+    if (!componentsComplete && missingComponents.trim().length < 2) {
+      setError("List the missing components.")
+      return
+    }
+    if (condition === "Incomplete" && componentsComplete) {
+      setError("Uncheck complete components when the condition is Incomplete.")
+      return
+    }
+    if (condition === "Damaged" && damageDescription.trim().length < 2) {
+      setError("Describe the damage found on the item.")
+      return
+    }
+    setError("")
+    await onSubmit({
+      condition,
+      componentsComplete,
+      missingComponents: missingComponents.trim(),
+      damageDescription: damageDescription.trim(),
+      notes: notes.trim(),
+      rentable: effectiveRentable,
+    })
+  }
+
+  return (
+    <form onSubmit={submit} className="mt-3 flex flex-col gap-3 rounded-xl bg-card p-3" noValidate>
+      <h3 className="text-xs font-semibold text-foreground">Return inspection form</h3>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
+          Item condition
+          <select
+            value={condition}
+            onChange={(event) => setCondition(event.target.value as ReturnCondition)}
+            className="h-9 rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+          >
+            {RETURN_CONDITIONS.map((option) => (
+              <option key={option.value} value={option.value}>{option.label} — {option.description}</option>
+            ))}
+          </select>
+        </label>
+        <div className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+          Components
+          <label className="flex min-h-9 items-center gap-2 rounded-lg border border-input bg-background px-2 text-xs font-normal text-foreground">
+            <input
+              type="checkbox"
+              checked={componentsComplete}
+              onChange={(event) => setComponentsComplete(event.target.checked)}
+              className="size-3.5 accent-primary"
+            />
+            All components were returned
+          </label>
+        </div>
+      </div>
+
+      {!componentsComplete ? (
+        <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
+          Missing components
+          <input
+            value={missingComponents}
+            onChange={(event) => setMissingComponents(event.target.value)}
+            maxLength={500}
+            placeholder="For example, missing belt and garment bag"
+            className="h-9 rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+          />
+        </label>
+      ) : null}
+
+      <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
+        Damage description{condition === "Damaged" ? " (required)" : " (if applicable)"}
+        <textarea
+          rows={2}
+          maxLength={1_000}
+          value={damageDescription}
+          onChange={(event) => setDamageDescription(event.target.value)}
+          placeholder="Describe any stains, tears, or missing pieces."
+          className="resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+        />
+      </label>
+
+      <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
+        Additional notes
+        <textarea
+          rows={2}
+          maxLength={1_000}
+          value={notes}
+          onChange={(event) => setNotes(event.target.value)}
+          placeholder="Anything the renter or future you should know."
+          className="resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+        />
+      </label>
+
+      <label className="flex items-start gap-2 rounded-lg bg-secondary/60 px-3 py-2 text-[11px] font-medium text-foreground">
+        <input
+          type="checkbox"
+          checked={effectiveRentable}
+          disabled={damagedOrIncomplete}
+          onChange={(event) => setRentable(event.target.checked)}
+          className="mt-0.5 size-3.5 accent-primary"
+        />
+        <span>
+          This item is fit to be rented again
+          {damagedOrIncomplete ? (
+            <span className="mt-0.5 block text-[10px] font-normal text-muted-foreground">
+              Damaged or incomplete items stay unavailable until they are repaired or completed.
+            </span>
+          ) : null}
+        </span>
+      </label>
+
+      {error ? <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p> : null}
+
+      <Button type="submit" size="sm" disabled={pending} aria-busy={pending}>
+        {pending ? <LoaderCircle data-icon="inline-start" aria-hidden="true" className="animate-spin" /> : null}
+        {pending ? "Submitting inspection..." : "Submit return inspection"}
+      </Button>
+    </form>
+  )
 }
 
 function MessageComposer({

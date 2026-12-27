@@ -89,6 +89,19 @@ export function DetailsScreen({
                 </p>
               </div>
               <p className="mt-1 text-[10px] text-muted-foreground">{item.inventoryCount} {item.inventoryCount === 1 ? "unit" : "units"} in stock</p>
+              {item.stock ? (
+                <div className="mt-2 rounded-xl bg-secondary/70 px-3 py-2">
+                  <p className="text-[10px] font-semibold text-foreground">
+                    {item.stock.availableNow} {item.stock.availableNow === 1 ? "unit" : "units"} available today
+                  </p>
+                  <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
+                    {item.stock.rentedOut ? `${item.stock.rentedOut} rented out${item.stock.overdue ? ` (${item.stock.overdue} overdue)` : ""} · ` : ""}
+                    {item.stock.inInspection ? `${item.stock.inInspection} in return inspection · ` : ""}
+                    {item.stock.reservedUpcoming ? `${item.stock.reservedUpcoming} reserved for upcoming dates · ` : ""}
+                    {item.stock.damaged ? `${item.stock.damaged} damaged/unrentable` : "Future dates are checked when you submit a request."}
+                  </p>
+                </div>
+              ) : null}
               <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{item.description}</p>
             </section>
 

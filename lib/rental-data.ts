@@ -1,28 +1,19 @@
 import "server-only"
 
-import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gte, inArray, isNull, lte, lt, or, sql } from "drizzle-orm"
 import { db } from "@/lib/db"
-import { notifications, rentalMessages, rentalRequests, rentalReviews } from "@/lib/db/schema"
-import type { RentalMessage, RentalOverview, ShopRatingSummary } from "@/lib/abang"
+import {
+  notifications,
+  rentalMessages,
+  rentalRequests,
+  rentalReviews,
+  rentalStatusHistory,
+} from "@/lib/db/schema"
+import type { RentalMessage, RentalOverview, RentalStatus, RentalStatusEvent, ShopRatingSummary } from "@/lib/abang"
+import { addCalendarDays, getManilaToday } from "@/lib/rental-availability"
+import { getReturnDeadline } from "@/lib/rental-lifecycle"
 
-function getManilaDate() {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Manila",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date())
-  const value = (name: string) => parts.find((part) => part.type === name)?.value ?? ""
-  return `${value("year")}-${value("month")}-${value("day")}`
-}
-
-function addCalendarDays(date: string, days: number) {
-  const result = new Date(`${date}T00:00:00.000Z`)
-  result.setUTCDate(result.getUTCDate() + days)
-  return result.toISOString().slice(0, 10)
-}
-
-function formatDueDate(date: string) {
+function formatCalendarDate(date: string) {
   return new Intl.DateTimeFormat("en-PH", {
     timeZone: "UTC",
     month: "short",
@@ -31,8 +22,86 @@ function formatDueDate(date: string) {
   }).format(new Date(`${date}T12:00:00.000Z`))
 }
 
-async function ensureRentalDueNotifications(userId: string) {
-  const today = getManilaDate()
+async function syncOverdueRentals(today: string) {
+  const now = new Date()
+  const overdueRequests = await db
+    .update(rentalRequests)
+    .set({ status: "Overdue", overdueRecordedAt: now })
+    .where(and(eq(rentalRequests.status, "Ongoing"), lt(rentalRequests.returnDeadline, now)))
+    .returning({
+      id: rentalRequests.id,
+      renterUserId: rentalRequests.renterUserId,
+      ownerUserId: rentalRequests.ownerUserId,
+      itemId: rentalRequests.itemId,
+      itemName: rentalRequests.itemName,
+      storeName: rentalRequests.storeName,
+      customerName: rentalRequests.customerName,
+      endDate: rentalRequests.endDate,
+    })
+
+  for (const request of overdueRequests) {
+    const dueLabel = formatCalendarDate(request.endDate)
+    await db.insert(rentalStatusHistory).values({
+      id: `overdue:${request.id}`,
+      requestId: request.id,
+      fromStatus: "Ongoing",
+      toStatus: "Overdue",
+      changedByRole: "system",
+      note: `Return deadline ${dueLabel} (11:59 PM Manila) passed.`,
+      createdAt: now,
+    }).onConflictDoNothing()
+
+    await db.insert(notifications).values([
+      {
+        id: `overdue:${request.id}:${request.renterUserId}`,
+        userId: request.renterUserId,
+        type: "rental_due" as const,
+        title: "Rental overdue",
+        message: `${request.itemName} was due back on ${dueLabel}. Please coordinate with ${request.storeName} to return it.`,
+        relatedRequestId: request.id,
+      },
+      {
+        id: `overdue:${request.id}:${request.ownerUserId}`,
+        userId: request.ownerUserId,
+        type: "rental_due" as const,
+        title: "Rental overdue",
+        message: `${request.itemName} from ${request.customerName} passed its ${dueLabel} return deadline. The unit stays unavailable until returned.`,
+        relatedRequestId: request.id,
+      },
+    ]).onConflictDoNothing()
+
+    const conflictingReservations = await db
+      .select({
+        id: rentalRequests.id,
+        startDate: rentalRequests.startDate,
+        endDate: rentalRequests.endDate,
+      })
+      .from(rentalRequests)
+      .where(
+        and(
+          eq(rentalRequests.itemId, request.itemId),
+          inArray(rentalRequests.status, ["Approved", "Ready for Pickup"]),
+          gte(rentalRequests.endDate, today),
+        ),
+      )
+
+    const conflictNotifications = conflictingReservations
+      .filter((reservation) => reservation.id !== request.id)
+      .map((reservation) => ({
+        id: `overdue-conflict:${request.id}:${reservation.id}`,
+        userId: request.ownerUserId,
+        type: "rental_status" as const,
+        title: "Overdue rental conflicts with an upcoming reservation",
+        message: `${request.itemName} is still out with ${request.customerName} (due ${dueLabel}) and overlaps the reservation for ${formatCalendarDate(reservation.startDate)}–${formatCalendarDate(reservation.endDate)}. Resolve the conflict before pickup.`,
+        relatedRequestId: request.id,
+      }))
+    if (conflictNotifications.length > 0) {
+      await db.insert(notifications).values(conflictNotifications).onConflictDoNothing()
+    }
+  }
+}
+
+async function ensureUpcomingReturnNotifications(today: string) {
   const dueThrough = addCalendarDays(today, 2)
   const dueRequests = await db
     .select({
@@ -46,13 +115,9 @@ async function ensureRentalDueNotifications(userId: string) {
     .from(rentalRequests)
     .where(
       and(
-        eq(rentalRequests.status, "Approved"),
+        eq(rentalRequests.status, "Ongoing"),
         gte(rentalRequests.endDate, today),
         lte(rentalRequests.endDate, dueThrough),
-        or(
-          eq(rentalRequests.renterUserId, userId),
-          eq(rentalRequests.ownerUserId, userId),
-        ),
       ),
     )
 
@@ -60,24 +125,31 @@ async function ensureRentalDueNotifications(userId: string) {
 
   const dueNotifications = dueRequests.flatMap((request) => [
     {
-      id: `rental-due:${request.id}:${request.renterUserId}`,
+      id: `rental-due:${request.id}:${request.renterUserId}:${request.endDate}`,
       userId: request.renterUserId,
       type: "rental_due" as const,
-      title: "Rental due soon",
-      message: `${request.itemName} is due back on ${formatDueDate(request.endDate)}.`,
+      title: "Return deadline approaching",
+      message: `${request.itemName} is due back on ${formatCalendarDate(request.endDate)} by 11:59 PM Manila time.`,
       relatedRequestId: request.id,
     },
     {
-      id: `rental-due:${request.id}:${request.ownerUserId}`,
+      id: `rental-due:${request.id}:${request.ownerUserId}:${request.endDate}`,
       userId: request.ownerUserId,
       type: "rental_due" as const,
-      title: "Rental due soon",
-      message: `${request.itemName} is due back on ${formatDueDate(request.endDate)} from ${request.customerName}.`,
+      title: "Return deadline approaching",
+      message: `${request.itemName} from ${request.customerName} is due back on ${formatCalendarDate(request.endDate)} by 11:59 PM Manila time.`,
       relatedRequestId: request.id,
     },
   ])
 
   await db.insert(notifications).values(dueNotifications).onConflictDoNothing()
+}
+
+async function syncRentalLifecycle(createDueNotifications: boolean) {
+  const today = getManilaToday()
+  await syncOverdueRentals(today)
+  if (createDueNotifications) await ensureUpcomingReturnNotifications(today)
+  return today
 }
 
 export async function getOwnerShopRating(ownerUserId: string): Promise<ShopRatingSummary> {
@@ -109,8 +181,9 @@ export async function getRentalOverviewForUser(
     includeShopRating = false,
   }: { createDueNotifications?: boolean; includeShopRating?: boolean } = {},
 ): Promise<RentalOverview> {
-  const [, rows, shopRating] = await Promise.all([
-    createDueNotifications ? ensureRentalDueNotifications(userId) : Promise.resolve(),
+  const today = await syncRentalLifecycle(createDueNotifications)
+
+  const [rows, shopRating] = await Promise.all([
     db
       .select()
       .from(rentalRequests)
@@ -134,7 +207,7 @@ export async function getRentalOverviewForUser(
       .map((request) => request.renterUserId),
   ))
 
-  const [messageRows, reviewRows, renterRatingRows] = await Promise.all([
+  const [messageRows, reviewRows, renterRatingRows, historyRows] = await Promise.all([
     requestIds.length === 0
       ? Promise.resolve([])
       : db
@@ -194,6 +267,13 @@ export async function getRentalOverviewForUser(
               eq(rentalReviews.reviewType, "renter"),
             ),
           ),
+    requestIds.length === 0
+      ? Promise.resolve([])
+      : db
+          .select()
+          .from(rentalStatusHistory)
+          .where(inArray(rentalStatusHistory.requestId, requestIds))
+          .orderBy(asc(rentalStatusHistory.createdAt)),
   ])
 
   const reviewsByRequest = new Map<string, typeof reviewRows>()
@@ -225,6 +305,20 @@ export async function getRentalOverviewForUser(
     messagesByRequest.set(message.requestId, messages)
   }
 
+  const historyByRequest = new Map<string, RentalStatusEvent[]>()
+  for (const event of historyRows) {
+    const events = historyByRequest.get(event.requestId) ?? []
+    events.push({
+      id: event.id,
+      fromStatus: (event.fromStatus as RentalStatus | null) ?? null,
+      toStatus: event.toStatus as RentalStatus,
+      changedByRole: event.changedByRole,
+      note: event.note ?? "",
+      createdAt: event.createdAt.toISOString(),
+    })
+    historyByRequest.set(event.requestId, events)
+  }
+
   const notificationRows = await db
     .select()
     .from(notifications)
@@ -243,6 +337,16 @@ export async function getRentalOverviewForUser(
         ? ratingsByRenter.get(request.renterUserId)
         : undefined
 
+      // Overdue units can block an upcoming reservation for the same item. Alert the owner in the UI.
+      const conflicting = request.ownerUserId === userId && request.status === "Overdue"
+        ? rows.find((candidate) =>
+            candidate.id !== request.id
+            && candidate.itemId === request.itemId
+            && (candidate.status === "Approved" || candidate.status === "Ready for Pickup")
+            && candidate.endDate >= today,
+          )
+        : undefined
+
       return {
         id: request.id,
         itemId: request.itemId,
@@ -252,7 +356,27 @@ export async function getRentalOverviewForUser(
         startDate: request.startDate,
         endDate: request.endDate,
         status: request.status,
+        returnDeadline: (request.returnDeadline ?? getReturnDeadline(request.endDate)).toISOString(),
+        approvedAt: request.approvedAt?.toISOString() ?? null,
+        readyForPickupAt: request.readyForPickupAt?.toISOString() ?? null,
+        pickedUpAt: request.pickedUpAt?.toISOString() ?? null,
         returnedAt: request.returnedAt?.toISOString() ?? null,
+        inspectedAt: request.inspectedAt?.toISOString() ?? null,
+        clearedAt: request.clearedAt?.toISOString() ?? null,
+        completedAt: request.completedAt?.toISOString() ?? null,
+        cancelledAt: request.cancelledAt?.toISOString() ?? null,
+        cancelledByRole: request.cancelledByRole ?? null,
+        cancellationReason: request.cancellationReason ?? "",
+        returnCondition: request.returnCondition ?? null,
+        componentsComplete: request.componentsComplete ?? null,
+        missingComponents: request.missingComponents ?? "",
+        damageDescription: request.damageDescription ?? "",
+        inspectionNotes: request.inspectionNotes ?? "",
+        rentableAfterInspection: request.rentableAfterInspection ?? null,
+        scheduleConflict: conflicting
+          ? `${conflicting.startDate} to ${conflicting.endDate} (${conflicting.status})`
+          : null,
+        history: historyByRequest.get(request.id) ?? [],
         ownerArchived: request.ownerUserId === userId && request.ownerArchivedAt !== null,
         chatArchived: request.renterUserId === userId && request.renterChatArchivedAt !== null,
         renterRatingAverage: renterRating ? renterRating.total / renterRating.count : 0,
@@ -263,14 +387,14 @@ export async function getRentalOverviewForUser(
       }
     }),
     notifications: notificationRows.map((notification) => ({
-        id: notification.id,
-        type: notification.type,
-        title: notification.title,
-        message: notification.message,
-        relatedRequestId: notification.relatedRequestId ?? undefined,
-        read: notification.read,
-        createdAt: notification.createdAt.toISOString(),
-      })),
+      id: notification.id,
+      type: notification.type,
+      title: notification.title,
+      message: notification.message,
+      relatedRequestId: notification.relatedRequestId ?? undefined,
+      read: notification.read,
+      createdAt: notification.createdAt.toISOString(),
+    })),
     receivedReviews: reviewRows
       .filter((review) => review.targetUserId === userId && review.reviewType === "renter")
       .map((review) => ({

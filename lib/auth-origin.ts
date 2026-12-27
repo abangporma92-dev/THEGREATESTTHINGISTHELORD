@@ -6,10 +6,10 @@ const localOrigins = [
   "http://[::1]:3000",
 ]
 
-// Keep the preview origin exact; do not trust a wildcard on the shared v0.build domain.
-const v0PreviewOrigins = [
-  "https://porma-phase-1-backend-strengthening-perood-web-7000302b951462ad.v0.build",
-]
+type AddressedAuthority = {
+  host: string
+  protocol: "http" | "https" | null
+}
 
 function normalizeConfiguredOrigin(value: string | undefined, defaultProtocol = "https:") {
   const candidate = value?.trim()
@@ -43,47 +43,151 @@ function getConfiguredOrigins() {
     .filter((value): value is string => value !== null)
 }
 
-function firstHeaderValue(value: string | null) {
-  return value?.split(",")[0]?.trim().toLowerCase() || null
+function parseOriginHeader(value: string | null) {
+  if (!value || value === "null") return null
+
+  try {
+    const url = new URL(value)
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.origin !== value) return null
+    return url
+  } catch {
+    return null
+  }
+}
+
+function splitOutsideQuotes(value: string, delimiter: string) {
+  const parts: string[] = []
+  let current = ""
+  let quoted = false
+  let escaped = false
+
+  for (const character of value) {
+    if (escaped) {
+      current += character
+      escaped = false
+      continue
+    }
+    if (quoted && character === "\\") {
+      current += character
+      escaped = true
+      continue
+    }
+    if (character === '"') {
+      quoted = !quoted
+      current += character
+      continue
+    }
+    if (character === delimiter && !quoted) {
+      parts.push(current)
+      current = ""
+      continue
+    }
+    current += character
+  }
+
+  parts.push(current)
+  return parts
+}
+
+function toAuthority(hostValue: string | null | undefined, protocol: string | null): AddressedAuthority | null {
+  let host = hostValue?.trim()
+  if (!host) return null
+  if (host.startsWith('"') && host.endsWith('"') && host.length >= 2) {
+    host = host.slice(1, -1).replace(/\\(.)/g, "$1")
+  }
+  if (!host || /[\s/?#@\\"]/.test(host)) return null
+
+  const normalizedProtocol = protocol?.trim().toLowerCase().replace(/:$/, "")
+  return {
+    host,
+    protocol: normalizedProtocol === "http" || normalizedProtocol === "https" ? normalizedProtocol : null,
+  }
 }
 
 /**
- * The host the browser actually addressed. On Vercel this header is set by the edge network
- * and covers every domain attached to the deployment (production alias, custom domains,
- * deployment URLs), which is why exact env-based allowlists kept missing the shared link.
+ * RFC 7239 `Forwarded` carries the host the browser actually addressed. The Vercel
+ * preview tunnel rewrites `Host` and `X-Forwarded-Host` to the internal sandbox
+ * hostname (sb-….vercel.run) and keeps the public v0 preview address only in
+ * `Forwarded: host=…;proto=https`, so both places must be read.
  */
-function getAddressedHost(request: Request) {
-  return firstHeaderValue(request.headers.get("x-forwarded-host")) ?? firstHeaderValue(request.headers.get("host"))
+function parseForwardedHeader(value: string | null): AddressedAuthority[] {
+  if (!value) return []
+
+  return splitOutsideQuotes(value, ",").flatMap((element) => {
+    let host: string | null = null
+    let protocol: string | null = null
+
+    for (const pair of splitOutsideQuotes(element, ";")) {
+      const separator = pair.indexOf("=")
+      if (separator === -1) continue
+      const key = pair.slice(0, separator).trim().toLowerCase()
+      const pairValue = pair.slice(separator + 1).trim()
+      if (key === "host") host = pairValue
+      if (key === "proto") protocol = pairValue
+    }
+
+    const authority = toAuthority(host, protocol)
+    return authority ? [authority] : []
+  })
 }
 
-export function isTrustedAppOrigin(request: Request) {
-  const requestOrigin = request.headers.get("origin")
-  if (!requestOrigin || requestOrigin === "null") return false
+function headerList(value: string | null) {
+  return (value ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+}
 
-  let parsedOrigin: URL
-  try {
-    parsedOrigin = new URL(requestOrigin)
-    if (
-      (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") ||
-      parsedOrigin.origin !== requestOrigin
-    ) {
-      return false
-    }
-  } catch {
+function getAddressedAuthorities(request: Request): AddressedAuthority[] {
+  const forwardedProtos = headerList(request.headers.get("x-forwarded-proto"))
+  const protocol = forwardedProtos.length === 1 ? forwardedProtos[0] : null
+
+  const hostAuthority = toAuthority(request.headers.get("host"), protocol)
+
+  return [
+    ...parseForwardedHeader(request.headers.get("forwarded")),
+    ...headerList(request.headers.get("x-forwarded-host")).flatMap((host) => toAuthority(host, protocol) ?? []),
+    ...(hostAuthority ? [hostAuthority] : []),
+  ]
+}
+
+function isLocalHostname(hostname: string) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]"
+}
+
+function originMatchesAuthority(origin: URL, authority: AddressedAuthority) {
+  if (authority.protocol) {
+    if (origin.protocol !== `${authority.protocol}:`) return false
+    if (authority.protocol === "http" && !isLocalHostname(origin.hostname)) return false
+  } else if (origin.protocol !== "https:" && !isLocalHostname(origin.hostname)) {
     return false
   }
 
-  const trustedOrigins = new Set([
-    ...localOrigins,
-    ...v0PreviewOrigins,
-    ...getConfiguredOrigins(),
-  ])
-  if (trustedOrigins.has(parsedOrigin.origin)) return true
+  try {
+    const candidate = new URL(`${origin.protocol}//${authority.host}`)
+    if (candidate.username || candidate.password || candidate.pathname !== "/" || candidate.search || candidate.hash) {
+      return false
+    }
+    return candidate.host.toLowerCase() === origin.host.toLowerCase()
+  } catch {
+    return false
+  }
+}
 
-  // Same-origin check: a cross-site page cannot make the browser send a matching Origin.
-  const addressedHost = getAddressedHost(request)
-  if (!addressedHost || parsedOrigin.host.toLowerCase() !== addressedHost) return false
+export function isTrustedAppOrigin(request: Request) {
+  const origin = parseOriginHeader(request.headers.get("origin"))
+  if (!origin) return false
 
-  const isLocalHost = parsedOrigin.hostname === "localhost" || parsedOrigin.hostname === "127.0.0.1"
-  return parsedOrigin.protocol === "https:" || isLocalHost
+  const trustedOrigins = new Set([...localOrigins, ...getConfiguredOrigins()])
+  if (trustedOrigins.has(origin.origin)) return true
+
+  // Fetch Metadata is set by the browser and cannot be forged by page scripts, so the
+  // forwarded-host fallback is only considered for a request the browser itself labels
+  // same-origin. This keeps forged Forwarded / X-Forwarded-Host values from being trusted.
+  if (request.headers.get("sec-fetch-site")?.trim().toLowerCase() !== "same-origin") return false
+
+  // Same-origin check: the browser's Origin must match the host it addressed. Browser scripts
+  // cannot set Forwarded / X-Forwarded-Host / Host on a cross-site request, so a cross-site page
+  // cannot make these match its own Origin.
+  return getAddressedAuthorities(request).some((authority) => originMatchesAuthority(origin, authority))
 }

@@ -9,7 +9,9 @@ import { NotificationCenter } from "./notification-center"
 import { StatusBadge } from "./ui"
 
 export type OwnerActionResult = { success: true } | { success: false; error: string }
-export type OwnerItemChanges = Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">>
+export type OwnerItemChanges = Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">> & {
+  damagedCount?: number
+}
 export type NewStoreItemInput = {
   name: string
   description: string
@@ -404,6 +406,15 @@ function CreateListingForm({
   )
 }
 
+function StockCell({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="rounded-lg bg-muted/60 px-2 py-1.5">
+      <dt className="text-[8px] font-medium uppercase tracking-wide text-muted-foreground">{label}</dt>
+      <dd className="mt-0.5 text-[11px] font-semibold text-foreground">{value}</dd>
+    </div>
+  )
+}
+
 function OwnerItemCard({
   item,
   onUpdateItem,
@@ -419,6 +430,7 @@ function OwnerItemCard({
   const [descriptionDraft, setDescriptionDraft] = useState(item.description)
   const [priceDraft, setPriceDraft] = useState(String(item.pricePerDay))
   const [inventoryDraft, setInventoryDraft] = useState(String(item.inventoryCount))
+  const [damagedDraft, setDamagedDraft] = useState(String(item.stock?.damaged ?? 0))
   const [isSaving, setIsSaving] = useState(false)
   const [isRemoving, setIsRemoving] = useState(false)
   const [confirmRemoval, setConfirmRemoval] = useState(false)
@@ -433,7 +445,8 @@ function OwnerItemCard({
     setDescriptionDraft(item.description)
     setPriceDraft(String(item.pricePerDay))
     setInventoryDraft(String(item.inventoryCount))
-  }, [item.description, item.inventoryCount, item.pricePerDay])
+    setDamagedDraft(String(item.stock?.damaged ?? 0))
+  }, [item.description, item.inventoryCount, item.pricePerDay, item.stock?.damaged])
 
   const nextAvailability: Availability = item.availability === "Available" ? "Unavailable" : "Available"
 
@@ -491,6 +504,18 @@ function OwnerItemCard({
 
   async function toggleAvailability() {
     await persist({ availability: nextAvailability }, "Availability saved.")
+  }
+
+  async function saveDamagedCount() {
+    const damagedCount = Number(damagedDraft)
+    if (!Number.isInteger(damagedCount) || damagedCount < 0 || damagedCount > item.inventoryCount) {
+      setItemError(`Set damaged or unrentable units between 0 and ${item.inventoryCount}.`)
+      setStatusMessage("")
+      return
+    }
+    if (damagedCount !== (item.stock?.damaged ?? 0)) {
+      await persist({ damagedCount }, "Damaged stock count saved.")
+    }
   }
 
   async function handlePhoto(event: ChangeEvent<HTMLInputElement>) {
@@ -575,13 +600,43 @@ function OwnerItemCard({
               <button type="button" disabled={isSaving || isRemoving} onClick={savePrice} className="min-h-7 rounded-full bg-secondary px-2 text-[9px] font-semibold text-foreground disabled:opacity-50">Save rate</button>
             </label>
             <label className="grid min-w-0 gap-1 text-[9px] font-medium text-muted-foreground">
-              Units available
+              Total physical stock
               <input type="number" min={0} max={1_000} step={1} inputMode="numeric" value={inventoryDraft} onChange={(event) => setInventoryDraft(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
               <button type="button" disabled={isSaving || isRemoving} onClick={saveInventoryCount} className="min-h-7 rounded-full bg-secondary px-2 text-[9px] font-semibold text-foreground disabled:opacity-50">Save stock</button>
             </label>
           </div>
         </div>
       </div>
+
+      {item.stock ? (
+        <section aria-label={`Inventory breakdown for ${item.name}`} className="mt-3 rounded-xl border border-border bg-background/60 p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[9px] font-semibold uppercase tracking-wide text-muted-foreground">Stock breakdown</p>
+            <p className="text-[9px] text-muted-foreground">{item.stock.availableNow} available now</p>
+          </div>
+          <dl className="mt-2 grid grid-cols-2 gap-1.5 text-[9px] sm:grid-cols-3">
+            <StockCell label="Total stock" value={item.stock.total} />
+            <StockCell label="Available now" value={item.stock.availableNow} />
+            <StockCell label="Reserved upcoming" value={item.stock.reservedUpcoming} />
+            <StockCell label="Currently rented" value={item.stock.rentedOut} />
+            <StockCell label="Overdue" value={item.stock.overdue} />
+            <StockCell label="In inspection" value={item.stock.inInspection} />
+            <StockCell label="Damaged / unrentable" value={item.stock.damaged} />
+          </dl>
+          <div className="mt-2 flex items-end gap-2">
+            <label className="grid min-w-0 flex-1 gap-1 text-[9px] font-medium text-muted-foreground">
+              Damaged / unrentable units
+              <input type="number" min={0} max={item.inventoryCount} step={1} inputMode="numeric" value={damagedDraft} onChange={(event) => setDamagedDraft(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
+            </label>
+            <button type="button" disabled={isSaving || isRemoving} onClick={saveDamagedCount} className="min-h-8 rounded-full bg-secondary px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
+              Save damaged
+            </button>
+          </div>
+          <p className="mt-1.5 text-[9px] leading-relaxed text-muted-foreground">
+            Damaged items returned from clearance are added here automatically. Lower this count once a unit is repaired and fit to rent again.
+          </p>
+        </section>
+      ) : null}
 
       <label className="mt-3 grid gap-1 text-[10px] font-medium text-muted-foreground">
         Description

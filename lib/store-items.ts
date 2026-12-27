@@ -1,14 +1,16 @@
 import "server-only"
 
 import { and, asc, desc, eq, inArray } from "drizzle-orm"
-import { type Availability, type Item, type RentalReview } from "@/lib/abang"
+import { type Availability, type Item, type ItemStockBreakdown, type RentalReview } from "@/lib/abang"
 import { db } from "@/lib/db"
 import { getListingImageSrc } from "@/lib/listing-images"
-import { maximumConcurrentRentals } from "@/lib/rental-availability"
+import { DATE_RANGE_COMMITMENT_STATUSES, INSPECTION_STATUSES, PHYSICALLY_OUT_STATUSES } from "@/lib/rental-lifecycle"
+import { blockingPeriodsForItem, getManilaToday, maximumConcurrentRentals } from "@/lib/rental-availability"
 import { rentalRequests, rentalReviews, storeItems, userProfiles } from "@/lib/db/schema"
 
 export type OwnerStoreItemChanges = Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">> & {
   imagePathname?: string
+  damagedCount?: number
 }
 
 type CatalogRow = {
@@ -22,11 +24,13 @@ type CatalogRow = {
   imagePathname: string
   pricePerDay: number
   inventoryCount: number
+  damagedCount: number
   availability: Availability
   isActive: boolean
 }
 
 const getCatalogImageSrc = getListingImageSrc
+const ACTIVE_STOCK_STATUSES = [...DATE_RANGE_COMMITMENT_STATUSES, ...PHYSICALLY_OUT_STATUSES, ...INSPECTION_STATUSES]
 
 function toRentalReview(row: {
   id: string
@@ -41,7 +45,7 @@ function toRentalReview(row: {
   return { ...row, createdAt: row.createdAt.toISOString() }
 }
 
-function toCatalogItem(row: CatalogRow, reviews: RentalReview[]): Item {
+function toCatalogItem(row: CatalogRow, reviews: RentalReview[], stock: ItemStockBreakdown): Item {
   return {
     id: row.id,
     name: row.name,
@@ -55,7 +59,27 @@ function toCatalogItem(row: CatalogRow, reviews: RentalReview[]): Item {
     image: getCatalogImageSrc(row.imagePathname),
     pricePerDay: row.pricePerDay,
     reviews,
+    stock,
   }
+}
+
+export function buildStockBreakdown(
+  inventoryCount: number,
+  damagedCount: number,
+  requests: Array<{ status: string; startDate: string; endDate: string }>,
+  today: string,
+): ItemStockBreakdown {
+  const rentedOut = requests.filter((request) => (PHYSICALLY_OUT_STATUSES as readonly string[]).includes(request.status)).length
+  const overdue = requests.filter((request) => request.status === "Overdue").length
+  const inInspection = requests.filter((request) => (INSPECTION_STATUSES as readonly string[]).includes(request.status)).length
+  const damaged = Math.min(damagedCount, inventoryCount)
+  const availableNow = Math.max(0, inventoryCount - damaged - rentedOut - inInspection)
+  const upcomingCommitments = requests
+    .filter((request) => (DATE_RANGE_COMMITMENT_STATUSES as readonly string[]).includes(request.status) && request.endDate >= today)
+    .map((request) => ({ startDate: request.startDate, endDate: request.endDate }))
+  const reservedUpcoming = Math.min(inventoryCount, maximumConcurrentRentals(upcomingCommitments))
+
+  return { total: inventoryCount, availableNow, reservedUpcoming, rentedOut, overdue, inInspection, damaged }
 }
 
 const catalogSelection = {
@@ -69,8 +93,45 @@ const catalogSelection = {
   imagePathname: storeItems.imagePathname,
   pricePerDay: storeItems.pricePerDay,
   inventoryCount: storeItems.inventoryCount,
+  damagedCount: storeItems.damagedCount,
   availability: storeItems.availability,
   isActive: storeItems.isActive,
+}
+
+async function getStockBreakdownMap(itemIds: string[], today: string) {
+  const stockByItem = new Map<string, ItemStockBreakdown>()
+  if (itemIds.length === 0) return stockByItem
+
+  const [itemRows, requestRows] = await Promise.all([
+    db
+      .select({ id: storeItems.id, inventoryCount: storeItems.inventoryCount, damagedCount: storeItems.damagedCount })
+      .from(storeItems)
+      .where(inArray(storeItems.id, itemIds)),
+    db
+      .select({
+        itemId: rentalRequests.itemId,
+        status: rentalRequests.status,
+        startDate: rentalRequests.startDate,
+        endDate: rentalRequests.endDate,
+      })
+      .from(rentalRequests)
+      .where(and(inArray(rentalRequests.itemId, itemIds), inArray(rentalRequests.status, ACTIVE_STOCK_STATUSES))),
+  ])
+
+  const requestsByItem = new Map<string, typeof requestRows>()
+  for (const request of requestRows) {
+    const list = requestsByItem.get(request.itemId) ?? []
+    list.push(request)
+    requestsByItem.set(request.itemId, list)
+  }
+
+  for (const item of itemRows) {
+    stockByItem.set(
+      item.id,
+      buildStockBreakdown(item.inventoryCount, item.damagedCount, requestsByItem.get(item.id) ?? [], today),
+    )
+  }
+  return stockByItem
 }
 
 export async function getStoreCatalog(): Promise<Item[]> {
@@ -111,7 +172,16 @@ export async function getStoreCatalog(): Promise<Item[]> {
     reviewsByItem.set(row.itemId, reviews)
   }
 
-  return rows.map((row) => toCatalogItem(row, reviewsByItem.get(row.id) ?? []))
+  const today = getManilaToday()
+  const stockByItem = await getStockBreakdownMap(rows.map((row) => row.id), today)
+
+  return rows.map((row) =>
+    toCatalogItem(
+      row,
+      reviewsByItem.get(row.id) ?? [],
+      stockByItem.get(row.id) ?? buildStockBreakdown(row.inventoryCount, row.damagedCount, [], today),
+    ),
+  )
 }
 
 export async function getStoreCatalogItem(itemId: string) {
@@ -147,8 +217,12 @@ export async function getStoreCatalogItem(itemId: string) {
 
   if (!row) return null
 
+  const today = getManilaToday()
+  const stockByItem = await getStockBreakdownMap([row.id], today)
+  const stock = stockByItem.get(row.id) ?? buildStockBreakdown(row.inventoryCount, row.damagedCount, [], today)
+
   return {
-    item: toCatalogItem(row, reviews),
+    item: toCatalogItem(row, reviews, stock),
     ownerUserId: row.ownerUserId,
     isActive: row.isActive,
   }
@@ -172,7 +246,7 @@ export type SaveStoreItemResult =
 export function describeSaveStoreItemFailure(result: Exclude<SaveStoreItemResult, { ok: true }>, requestedUnits?: number) {
   switch (result.reason) {
     case "reserved_stock":
-      return `You can't lower stock to ${requestedUnits ?? 0}: pending or approved reservations already need ${result.requiredUnits} unit${result.requiredUnits === 1 ? "" : "s"} on the same dates. Keep at least ${result.requiredUnits}, or decline or complete those rentals first.`
+      return `You can't set stock that low: damaged units plus active rentals or reservations need ${result.requiredUnits} unit${result.requiredUnits === 1 ? "" : "s"} for the same dates. Keep at least ${result.requiredUnits}, or wait for those rentals to finish first.`
     case "inactive":
       return "This listing was removed from your shop and can no longer be edited."
     case "not_owner":
@@ -188,7 +262,8 @@ export async function getOwnerCreatedStoreItem(ownerUserId: string, itemId: stri
     .from(storeItems)
     .where(and(eq(storeItems.id, itemId), eq(storeItems.ownerUserId, ownerUserId)))
     .limit(1)
-  return row ? toCatalogItem(row, []) : null
+  if (!row) return null
+  return toCatalogItem(row, [], buildStockBreakdown(row.inventoryCount, row.damagedCount, [], getManilaToday()))
 }
 
 export async function storeItemIdExists(itemId: string) {
@@ -217,6 +292,7 @@ export async function saveOwnerStoreItemChanges(
         storeName: storeItems.storeName,
         isActive: storeItems.isActive,
         inventoryCount: storeItems.inventoryCount,
+        damagedCount: storeItems.damagedCount,
       })
       .from(storeItems)
       .where(and(eq(storeItems.id, itemId), eq(storeItems.ownerUserId, ownerUserId)))
@@ -226,16 +302,29 @@ export async function saveOwnerStoreItemChanges(
     if (!ownedItem || ownedItem.storeName !== storeName) return { ok: false, reason: "not_found" }
     if (!ownedItem.isActive) return { ok: false, reason: "inactive" }
 
-    if (typeof changes.inventoryCount === "number") {
+    if (typeof changes.inventoryCount === "number" || typeof changes.damagedCount === "number") {
+      const nextInventory = typeof changes.inventoryCount === "number" ? changes.inventoryCount : ownedItem.inventoryCount
+      const nextDamaged = typeof changes.damagedCount === "number" ? changes.damagedCount : ownedItem.damagedCount
+      if (nextDamaged > nextInventory) {
+        return { ok: false, reason: "reserved_stock", requiredUnits: nextDamaged }
+      }
+
+      const today = getManilaToday()
       const commitments = await tx
-        .select({ startDate: rentalRequests.startDate, endDate: rentalRequests.endDate })
+        .select({
+          status: rentalRequests.status,
+          startDate: rentalRequests.startDate,
+          endDate: rentalRequests.endDate,
+        })
         .from(rentalRequests)
         .where(and(
           eq(rentalRequests.itemId, itemId),
-          inArray(rentalRequests.status, ["Pending Approval", "Approved"]),
+          inArray(rentalRequests.status, ACTIVE_STOCK_STATUSES),
         ))
-      const requiredUnits = maximumConcurrentRentals(commitments)
-      if (requiredUnits > changes.inventoryCount) return { ok: false, reason: "reserved_stock", requiredUnits }
+      const activePeriods = blockingPeriodsForItem(commitments, today, today)
+        .filter((period) => period.endDate >= today)
+      const requiredUnits = nextDamaged + maximumConcurrentRentals(activePeriods)
+      if (requiredUnits > nextInventory) return { ok: false, reason: "reserved_stock", requiredUnits }
     }
 
     const [updatedItem] = await tx
