@@ -269,7 +269,7 @@ export function OwnerScreen({
                   </p>
                   {req.scheduleConflict ? (
                     <p className="mt-2 rounded-lg bg-card px-3 py-2 text-[11px] font-medium text-rose-700">
-                      Conflict alert: this overdue unit overlaps an upcoming reservation ({req.scheduleConflict}). Resolve the conflict with the renter before that pickup — the reservation was not changed automatically.
+                      Conflict alert: the units free while this rental is overdue cannot cover all upcoming reservations ({req.scheduleConflict}). Resolve the conflict with the renter before that pickup — existing reservations were not cancelled automatically.
                     </p>
                   ) : null}
                 </div>
