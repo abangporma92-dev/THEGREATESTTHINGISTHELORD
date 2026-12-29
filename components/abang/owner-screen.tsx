@@ -223,7 +223,7 @@ export function OwnerScreen({
       ) : (
         <ul className="flex flex-col gap-4">
           {visibleRequests.map((req) => (
-            <li key={req.id} className="min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-5">
+            <li key={req.id} className="@container min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
                   <h2 className="break-words font-semibold text-card-foreground">{req.itemName}</h2>
@@ -232,9 +232,9 @@ export function OwnerScreen({
                 <StatusBadge status={req.status} />
               </div>
 
-              <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
+              <dl className="mt-4 grid gap-2 text-sm @sm:grid-cols-2">
                 <InfoCell label="Customer" value={req.customerName} />
-                <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/60 px-3 py-2 sm:block sm:space-y-0.5">
+                <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/60 px-3 py-2 @sm:block @sm:space-y-0.5">
                   <dt className="text-muted-foreground">Renter rating</dt>
                   <dd className="flex items-center gap-1.5 break-words font-medium text-foreground">
                     {req.renterRatingCount ? (
@@ -290,7 +290,7 @@ export function OwnerScreen({
               {req.returnCondition ? (
                 <div className="mt-4 rounded-xl border border-border bg-background/60 p-3">
                   <p className="text-xs font-semibold text-foreground">Return inspection summary</p>
-                  <dl className="mt-2 grid gap-2 text-[11px] sm:grid-cols-2">
+                  <dl className="mt-2 grid gap-2 text-[11px] @sm:grid-cols-2">
                     <SummaryCell label="Condition" value={RETURN_CONDITION_LABELS[req.returnCondition]} />
                     <SummaryCell
                       label="Components"
@@ -343,10 +343,10 @@ export function OwnerScreen({
               </div>
 
               {req.status === "Pending Approval" ? (
-                <div className="mt-4 flex flex-col gap-2 sm:flex-row">
+                <div className="mt-4 flex flex-col gap-2 @sm:flex-row">
                   <Button
                     size="lg"
-                    className="sm:flex-1"
+                    className="@sm:flex-1"
                     onClick={() => void updateRequestStatus(req.id, "approve")}
                     disabled={pendingStatusId !== null || req.messages.length === 0}
                     aria-busy={pendingStatusId === req.id}
@@ -358,7 +358,7 @@ export function OwnerScreen({
                   <Button
                     size="lg"
                     variant="destructive"
-                    className="sm:flex-1"
+                    className="@sm:flex-1"
                     onClick={() => void updateRequestStatus(req.id, "decline")}
                     disabled={pendingStatusId !== null}
                     aria-busy={pendingStatusId === req.id}
@@ -373,11 +373,11 @@ export function OwnerScreen({
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
                     The item is reserved for these dates. Prepare it for pickup when it is ready for collection. Use Cancel Reservation if the booking cannot proceed.
                   </p>
-                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                  <div className="mt-3 flex flex-col gap-2 @sm:flex-row">
                     <Button
                       type="button"
                       size="sm"
-                      className="sm:flex-1"
+                      className="@sm:flex-1"
                       onClick={() => void runSingleAction(req.id, () => onMarkReady(req.id))}
                       disabled={pendingActionId !== null}
                       aria-busy={pendingActionId === req.id}
@@ -389,7 +389,7 @@ export function OwnerScreen({
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="sm:flex-1"
+                      className="@sm:flex-1"
                       onClick={() => setConfirmation({ kind: "cancel", request: req })}
                       disabled={pendingActionId !== null}
                     >
@@ -403,20 +403,27 @@ export function OwnerScreen({
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
                     The renter was notified. Confirm pickup only when the renter physically receives the item; that moves the rental to Ongoing and records the actual pickup time.
                   </p>
-                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                  {req.pickupBlockedReason ? (
+                    <p role="alert" className="mt-2 rounded-lg border border-rose-500/25 bg-rose-500/5 px-3 py-2 text-[11px] font-medium leading-relaxed text-rose-700">
+                      {req.pickupBlockedReason}
+                    </p>
+                  ) : null}
+                  <div className="mt-3 flex flex-col gap-2 @sm:flex-row">
                     <Button
                       type="button"
                       size="sm"
-                      className="sm:flex-1"
+                      className="@sm:flex-1"
                       onClick={() => setConfirmation({ kind: "pickup", request: req })}
+                      disabled={Boolean(req.pickupBlockedReason)}
+                      title={req.pickupBlockedReason ?? undefined}
                     >
-                      Confirm item pickup
+                      {req.pickupBlockedReason ? "Pickup blocked until a unit is free" : "Confirm item pickup"}
                     </Button>
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="sm:flex-1"
+                      className="@sm:flex-1"
                       onClick={() => setConfirmation({ kind: "cancel", request: req })}
                     >
                       Cancel reservation
@@ -491,11 +498,11 @@ export function OwnerScreen({
                       onSubmit={(rating, comment) => onSubmitReview(req.id, rating, comment)}
                     />
                   )}
-                  <div className="mt-4 flex flex-col gap-2 sm:flex-row">
+                  <div className="mt-4 flex flex-col gap-2 @sm:flex-row">
                     <Button
                       type="button"
                       variant="outline"
-                      className="sm:flex-1"
+                      className="@sm:flex-1"
                       onClick={() => void runSingleAction(req.id, () => onUpdateCompletedRental(req.id, req.ownerArchived ? "restore" : "archive"))}
                       disabled={pendingActionId !== null}
                       aria-busy={pendingActionId === req.id}
@@ -512,7 +519,7 @@ export function OwnerScreen({
                     <Button
                       type="button"
                       variant="destructive"
-                      className="sm:flex-1"
+                      className="@sm:flex-1"
                       onClick={() => setConfirmation({ kind: "delete", request: req })}
                       disabled={pendingActionId !== null}
                     >
@@ -617,7 +624,7 @@ export function OwnerScreen({
 
 function InfoCell({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/60 px-3 py-2 sm:block sm:space-y-0.5">
+    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-muted/60 px-3 py-2 @sm:block @sm:space-y-0.5">
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="break-words font-medium text-foreground">{value}</dd>
     </div>
@@ -678,31 +685,31 @@ function ReturnInspectionForm({
   }
 
   return (
-    <form onSubmit={submit} className="mt-3 flex flex-col gap-3 rounded-xl bg-card p-3" noValidate>
+    <form onSubmit={submit} className="@container mt-3 flex max-w-full min-w-0 flex-col gap-3 rounded-xl bg-card p-3" noValidate>
       <h3 className="text-xs font-semibold text-foreground">Return inspection form</h3>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
+      <div className="grid min-w-0 grid-cols-1 gap-3 @sm:grid-cols-2">
+        <label className="grid min-w-0 max-w-full gap-1 text-[11px] font-medium text-muted-foreground">
           Item condition
           <select
             value={condition}
             onChange={(event) => setCondition(event.target.value as ReturnCondition)}
-            className="h-9 rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+            className="h-9 w-full min-w-0 max-w-full truncate rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
           >
             {RETURN_CONDITIONS.map((option) => (
               <option key={option.value} value={option.value}>{option.label} — {option.description}</option>
             ))}
           </select>
         </label>
-        <div className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+        <div className="flex min-w-0 flex-col gap-1 text-[11px] font-medium text-muted-foreground">
           Components
-          <label className="flex min-h-9 items-center gap-2 rounded-lg border border-input bg-background px-2 text-xs font-normal text-foreground">
+          <label className="flex min-h-9 min-w-0 max-w-full items-center gap-2 rounded-lg border border-input bg-background px-2 text-xs font-normal text-foreground">
             <input
               type="checkbox"
               checked={componentsComplete}
               onChange={(event) => setComponentsComplete(event.target.checked)}
-              className="size-3.5 accent-primary"
+              className="size-3.5 shrink-0 accent-primary"
             />
-            All components were returned
+            <span className="min-w-0 break-words">All components were returned</span>
           </label>
         </div>
       </div>
@@ -715,7 +722,7 @@ function ReturnInspectionForm({
             onChange={(event) => setMissingComponents(event.target.value)}
             maxLength={500}
             placeholder="For example, missing belt and garment bag"
-            className="h-9 rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+            className="h-9 w-full min-w-0 max-w-full rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
           />
         </label>
       ) : null}
@@ -728,7 +735,7 @@ function ReturnInspectionForm({
           value={damageDescription}
           onChange={(event) => setDamageDescription(event.target.value)}
           placeholder="Describe any stains, tears, or missing pieces."
-          className="resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+          className="w-full min-w-0 max-w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
         />
       </label>
 
@@ -740,7 +747,7 @@ function ReturnInspectionForm({
           value={notes}
           onChange={(event) => setNotes(event.target.value)}
           placeholder="Anything the renter or future you should know."
-          className="resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+          className="w-full min-w-0 max-w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
         />
       </label>
 

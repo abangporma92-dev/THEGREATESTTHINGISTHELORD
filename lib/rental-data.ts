@@ -8,10 +8,16 @@ import {
   rentalRequests,
   rentalReviews,
   rentalStatusHistory,
+  storeItems,
 } from "@/lib/db/schema"
 import type { RentalMessage, RentalOverview, RentalStatus, RentalStatusEvent, ShopRatingSummary } from "@/lib/abang"
 import { addCalendarDays, getManilaToday } from "@/lib/rental-availability"
-import { getReturnDeadline } from "@/lib/rental-lifecycle"
+import {
+  HELD_UNIT_STATUSES,
+  countHeldUnits,
+  describePickupInventoryBlock,
+  getReturnDeadline,
+} from "@/lib/rental-lifecycle"
 
 function formatCalendarDate(date: string) {
   return new Intl.DateTimeFormat("en-PH", {
@@ -38,6 +44,28 @@ async function syncOverdueRentals(today: string) {
       customerName: rentalRequests.customerName,
       endDate: rentalRequests.endDate,
     })
+
+  if (overdueRequests.length === 0) return
+
+  const overdueItemIds = Array.from(new Set(overdueRequests.map((request) => request.itemId)))
+  const [stockRows, heldRows] = await Promise.all([
+    db
+      .select({ id: storeItems.id, inventoryCount: storeItems.inventoryCount, damagedCount: storeItems.damagedCount })
+      .from(storeItems)
+      .where(inArray(storeItems.id, overdueItemIds)),
+    db
+      .select({ itemId: rentalRequests.itemId, status: rentalRequests.status })
+      .from(rentalRequests)
+      .where(and(
+        inArray(rentalRequests.itemId, overdueItemIds),
+        inArray(rentalRequests.status, HELD_UNIT_STATUSES),
+      )),
+  ])
+  const stockByItem = new Map(stockRows.map((row) => [row.id, row]))
+  const heldCountByItem = new Map<string, number>()
+  for (const row of heldRows) {
+    heldCountByItem.set(row.itemId, (heldCountByItem.get(row.itemId) ?? 0) + 1)
+  }
 
   for (const request of overdueRequests) {
     const dueLabel = formatCalendarDate(request.endDate)
@@ -70,6 +98,12 @@ async function syncOverdueRentals(today: string) {
       },
     ]).onConflictDoNothing()
 
+    // A multi-unit listing with another free unit does not actually conflict with later reservations.
+    const stock = stockByItem.get(request.itemId)
+    const damaged = stock ? Math.min(stock.damagedCount, stock.inventoryCount) : 0
+    const freeRentableUnits = stock ? stock.inventoryCount - damaged - (heldCountByItem.get(request.itemId) ?? 0) : 0
+    if (freeRentableUnits >= 1) continue
+
     const conflictingReservations = await db
       .select({
         id: rentalRequests.id,
@@ -92,7 +126,7 @@ async function syncOverdueRentals(today: string) {
         userId: request.ownerUserId,
         type: "rental_status" as const,
         title: "Overdue rental conflicts with an upcoming reservation",
-        message: `${request.itemName} is still out with ${request.customerName} (due ${dueLabel}) and overlaps the reservation for ${formatCalendarDate(reservation.startDate)}–${formatCalendarDate(reservation.endDate)}. Resolve the conflict before pickup.`,
+        message: `${request.itemName} is still out with ${request.customerName} (due ${dueLabel}) and no other rentable unit is free for the reservation on ${formatCalendarDate(reservation.startDate)}–${formatCalendarDate(reservation.endDate)}. Resolve the conflict before pickup.`,
         relatedRequestId: request.id,
       }))
     if (conflictNotifications.length > 0) {
@@ -199,6 +233,17 @@ export async function getRentalOverviewForUser(
       .orderBy(desc(rentalRequests.createdAt)),
     includeShopRating ? getOwnerShopRating(userId) : Promise.resolve(undefined),
   ])
+
+  const ownerItemIds = Array.from(new Set(
+    rows.filter((request) => request.ownerUserId === userId).map((request) => request.itemId),
+  ))
+  const ownerStockRows = ownerItemIds.length === 0
+    ? []
+    : await db
+        .select({ id: storeItems.id, inventoryCount: storeItems.inventoryCount, damagedCount: storeItems.damagedCount })
+        .from(storeItems)
+        .where(inArray(storeItems.id, ownerItemIds))
+  const ownerStockByItem = new Map(ownerStockRows.map((row) => [row.id, row]))
 
   const requestIds = rows.map((request) => request.id)
   const renterUserIds = Array.from(new Set(
@@ -337,15 +382,30 @@ export async function getRentalOverviewForUser(
         ? ratingsByRenter.get(request.renterUserId)
         : undefined
 
-      // Overdue units can block an upcoming reservation for the same item. Alert the owner in the UI.
-      const conflicting = request.ownerUserId === userId && request.status === "Overdue"
-        ? rows.find((candidate) =>
+      // Overdue units can block an upcoming reservation for the same item, but only when no
+      // other rentable unit of that listing is free. Alert the owner in the UI.
+      const ownerStock = request.ownerUserId === userId ? ownerStockByItem.get(request.itemId) : undefined
+      const itemRequests = request.ownerUserId === userId
+        ? rows.filter((candidate) => candidate.itemId === request.itemId)
+        : []
+      const freeRentableUnits = ownerStock
+        ? ownerStock.inventoryCount - Math.min(ownerStock.damagedCount, ownerStock.inventoryCount) - countHeldUnits(itemRequests)
+        : 0
+      const conflicting = request.ownerUserId === userId && request.status === "Overdue" && freeRentableUnits < 1
+        ? itemRequests.find((candidate) =>
             candidate.id !== request.id
-            && candidate.itemId === request.itemId
             && (candidate.status === "Approved" || candidate.status === "Ready for Pickup")
             && candidate.endDate >= today,
           )
         : undefined
+      const pickupBlockedReason = request.ownerUserId === userId && request.status === "Ready for Pickup" && ownerStock
+        ? describePickupInventoryBlock({
+            itemName: request.itemName,
+            inventoryCount: ownerStock.inventoryCount,
+            damagedCount: ownerStock.damagedCount,
+            otherUnits: itemRequests.filter((candidate) => candidate.id !== request.id),
+          })
+        : null
 
       return {
         id: request.id,
@@ -376,6 +436,7 @@ export async function getRentalOverviewForUser(
         scheduleConflict: conflicting
           ? `${conflicting.startDate} to ${conflicting.endDate} (${conflicting.status})`
           : null,
+        pickupBlockedReason,
         history: historyByRequest.get(request.id) ?? [],
         ownerArchived: request.ownerUserId === userId && request.ownerArchivedAt !== null,
         chatArchived: request.renterUserId === userId && request.renterChatArchivedAt !== null,

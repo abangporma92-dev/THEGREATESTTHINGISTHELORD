@@ -132,6 +132,8 @@ export interface RentalRequest {
   rentableAfterInspection: boolean | null
   /** Set for an overdue rental that overlaps another upcoming reservation for the same item. */
   scheduleConflict: string | null
+  /** Set for an owner's Ready for Pickup rental when no rentable physical unit is free. */
+  pickupBlockedReason: string | null
   history: RentalStatusEvent[]
   ownerArchived: boolean
   chatArchived: boolean

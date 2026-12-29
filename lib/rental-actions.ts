@@ -17,12 +17,14 @@ import {
 import { getManilaToday, requiredUnitsForBooking, type ItemCommitment } from "@/lib/rental-availability"
 import {
   DATE_RANGE_COMMITMENT_STATUSES,
+  HELD_UNIT_STATUSES,
   INSPECTION_STATUSES,
   PHYSICALLY_OUT_STATUSES,
   RETURN_CONDITION_LABELS,
   RETURN_CONDITIONS,
   canRenterCancel,
   canTransitionRentalStatus,
+  describePickupInventoryBlock,
   getReturnDeadline,
   isMessagingOpen,
 } from "@/lib/rental-lifecycle"
@@ -160,6 +162,7 @@ function buildCreatedRequestResult(
       inspectionNotes: "",
       rentableAfterInspection: null,
       scheduleConflict: null,
+      pickupBlockedReason: null,
       history: [
         {
           id: `created:${requestId}`,
@@ -699,6 +702,7 @@ export async function confirmRentalPickup(requestIdInput: unknown): Promise<Acti
       const [request] = await tx
         .select({
           id: rentalRequests.id,
+          itemId: rentalRequests.itemId,
           renterUserId: rentalRequests.renterUserId,
           itemName: rentalRequests.itemName,
           status: rentalRequests.status,
@@ -709,6 +713,37 @@ export async function confirmRentalPickup(requestIdInput: unknown): Promise<Acti
       if (!request) return { success: false as const, error: "Rental request not found." } as const
       if (!canTransitionRentalStatus(request.status, "Ongoing")) {
         return { success: false as const, error: "Only an item marked Ready for Pickup can be confirmed as collected." } as const
+      }
+
+      // Lock the listing before counting held units so two pickups cannot both claim the last unit.
+      const [itemStock] = await tx
+        .select({
+          inventoryCount: storeItems.inventoryCount,
+          damagedCount: storeItems.damagedCount,
+        })
+        .from(storeItems)
+        .where(eq(storeItems.id, request.itemId))
+        .for("update")
+        .limit(1)
+      if (!itemStock) {
+        return { success: false as const, error: "This listing could not be found, so pickup cannot be confirmed." } as const
+      }
+
+      const heldUnits = await tx
+        .select({ id: rentalRequests.id, status: rentalRequests.status })
+        .from(rentalRequests)
+        .where(and(
+          eq(rentalRequests.itemId, request.itemId),
+          inArray(rentalRequests.status, HELD_UNIT_STATUSES),
+        ))
+      const pickupBlockedReason = describePickupInventoryBlock({
+        itemName: request.itemName,
+        inventoryCount: itemStock.inventoryCount,
+        damagedCount: itemStock.damagedCount,
+        otherUnits: heldUnits.filter((unit) => unit.id !== request.id),
+      })
+      if (pickupBlockedReason) {
+        return { success: false as const, error: pickupBlockedReason } as const
       }
 
       const now = new Date()

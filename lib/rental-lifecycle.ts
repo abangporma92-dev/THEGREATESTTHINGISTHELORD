@@ -4,8 +4,40 @@ import type { RentalStatus, ReturnCondition } from "./abang"
 export const DATE_RANGE_COMMITMENT_STATUSES = ["Pending Approval", "Approved", "Ready for Pickup"] as const
 export const PHYSICALLY_OUT_STATUSES = ["Ongoing", "Overdue"] as const
 export const INSPECTION_STATUSES = ["Returned", "Clearance"] as const
+// Units a shop cannot hand to the next renter: out with a customer or still inside awaiting clearance.
+export const HELD_UNIT_STATUSES = [...PHYSICALLY_OUT_STATUSES, ...INSPECTION_STATUSES] as const
 export const CLOSED_STATUSES = ["Completed", "Declined", "Cancelled"] as const
 export const CANCELLABLE_STATUSES = ["Pending Approval", "Approved", "Ready for Pickup"] as const
+
+export function countHeldUnits(requests: ReadonlyArray<{ status: string }>) {
+  return requests.filter((request) => (HELD_UNIT_STATUSES as readonly string[]).includes(request.status)).length
+}
+
+/**
+ * Explains why a pickup cannot be confirmed because no rentable physical unit is free.
+ * Other reservations for later dates do not count: only units actually held right now do.
+ */
+export function describePickupInventoryBlock(input: {
+  itemName: string
+  inventoryCount: number
+  damagedCount: number
+  otherUnits: ReadonlyArray<{ status: string }>
+}): string | null {
+  const damaged = Math.min(Math.max(input.damagedCount, 0), input.inventoryCount)
+  const held = input.otherUnits.filter((unit) => (HELD_UNIT_STATUSES as readonly string[]).includes(unit.status))
+  if (input.inventoryCount - damaged - held.length >= 1) return null
+
+  if (held.some((unit) => unit.status === "Overdue")) {
+    return `Pickup is blocked: no rentable unit of ${input.itemName} is free while an overdue rental is still holding stock. Record that return and complete inspection and clearance first.`
+  }
+  if (held.some((unit) => unit.status === "Ongoing")) {
+    return `Pickup is blocked: every rentable unit of ${input.itemName} is currently out with another renter.`
+  }
+  if (held.some((unit) => unit.status === "Returned" || unit.status === "Clearance")) {
+    return `Pickup is blocked: the unit of ${input.itemName} is back but still awaiting inspection and clearance.`
+  }
+  return `Pickup is blocked: no rentable unit of ${input.itemName} is available because all units are marked damaged or unrentable.`
+}
 
 export const ALLOWED_RENTAL_TRANSITIONS: Record<RentalStatus, readonly RentalStatus[]> = {
   "Pending Approval": ["Approved", "Declined", "Cancelled"],

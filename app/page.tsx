@@ -12,7 +12,7 @@ import type { SampleUser } from "@/lib/abang"
 export const dynamic = "force-dynamic"
 
 export default async function Page() {
-  const { data: session, error } = await auth.getSession()
+  const { data: session, error } = await auth.getSessionReadOnly()
   if (error) console.error("[v0] Account session lookup failed", error)
 
   if (!session?.user) {
