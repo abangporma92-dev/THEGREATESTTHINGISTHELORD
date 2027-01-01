@@ -4,8 +4,104 @@ import type { RentalStatus, ReturnCondition } from "./abang"
 export const DATE_RANGE_COMMITMENT_STATUSES = ["Pending Approval", "Approved", "Ready for Pickup"] as const
 export const PHYSICALLY_OUT_STATUSES = ["Ongoing", "Overdue"] as const
 export const INSPECTION_STATUSES = ["Returned", "Clearance"] as const
+// Units a shop cannot hand to the next renter: out with a customer or still inside awaiting clearance.
+export const HELD_UNIT_STATUSES = [...PHYSICALLY_OUT_STATUSES, ...INSPECTION_STATUSES] as const
 export const CLOSED_STATUSES = ["Completed", "Declined", "Cancelled"] as const
 export const CANCELLABLE_STATUSES = ["Pending Approval", "Approved", "Ready for Pickup"] as const
+// Transactions that still need a decision, pickup, return, inspection, or clearance before a listing can be removed.
+export const UNRESOLVED_LISTING_STATUSES = [
+  ...DATE_RANGE_COMMITMENT_STATUSES,
+  ...PHYSICALLY_OUT_STATUSES,
+  ...INSPECTION_STATUSES,
+] as const
+
+export function countHeldUnits(requests: ReadonlyArray<{ status: string }>) {
+  return requests.filter((request) => (HELD_UNIT_STATUSES as readonly string[]).includes(request.status)).length
+}
+
+/**
+ * Explains why a pickup cannot be confirmed because no rentable physical unit is free.
+ * Other reservations for later dates do not count: only units actually held right now do.
+ */
+export function describePickupInventoryBlock(input: {
+  itemName: string
+  inventoryCount: number
+  damagedCount: number
+  otherUnits: ReadonlyArray<{ status: string }>
+}): string | null {
+  const damaged = Math.min(Math.max(input.damagedCount, 0), input.inventoryCount)
+  const held = input.otherUnits.filter((unit) => (HELD_UNIT_STATUSES as readonly string[]).includes(unit.status))
+  if (input.inventoryCount - damaged - held.length >= 1) return null
+
+  if (held.some((unit) => unit.status === "Overdue")) {
+    return `Pickup is blocked: no rentable unit of ${input.itemName} is free while an overdue rental is still holding stock. Record that return and complete inspection and clearance first.`
+  }
+  if (held.some((unit) => unit.status === "Ongoing")) {
+    return `Pickup is blocked: every rentable unit of ${input.itemName} is currently out with another renter.`
+  }
+  if (held.some((unit) => unit.status === "Returned" || unit.status === "Clearance")) {
+    return `Pickup is blocked: the unit of ${input.itemName} is back but still awaiting inspection and clearance.`
+  }
+  return `Pickup is blocked: no rentable unit of ${input.itemName} is available because all units are marked damaged or unrentable.`
+}
+
+/** Formats a calendar date (YYYY-MM-DD) as a long Manila calendar date, e.g. "March 20, 2027". */
+export function formatCalendarDateLong(date: string) {
+  const parsed = new Date(`${date}T12:00:00.000Z`)
+  if (Number.isNaN(parsed.getTime())) return date
+  return new Intl.DateTimeFormat("en-PH", {
+    timeZone: "UTC",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  }).format(parsed)
+}
+
+/**
+ * Explains why an actual handover cannot be confirmed on a given Manila calendar day.
+ * Preparing the dress early is allowed; only the pickup confirmation is date-bound.
+ */
+export function describePickupScheduleBlock(input: { startDate: string; endDate: string; today: string }): string | null {
+  if (input.today < input.startDate) {
+    return `This rental is scheduled for pickup on ${formatCalendarDateLong(input.startDate)}. Pickup cannot be confirmed before the scheduled date.`
+  }
+  if (input.today > input.endDate) {
+    return `The agreed rental period ended on ${formatCalendarDateLong(input.endDate)}. Pickup can no longer be confirmed after the agreed end date.`
+  }
+  return null
+}
+
+/** Date rules first, then the existing physical-unit pickup guard. */
+export function evaluatePickupConfirmation(input: {
+  itemName: string
+  startDate: string
+  endDate: string
+  today: string
+  inventoryCount: number
+  damagedCount: number
+  otherUnits: ReadonlyArray<{ status: string }>
+}): string | null {
+  const scheduleBlock = describePickupScheduleBlock(input)
+  if (scheduleBlock) return scheduleBlock
+  return describePickupInventoryBlock({
+    itemName: input.itemName,
+    inventoryCount: input.inventoryCount,
+    damagedCount: input.damagedCount,
+    otherUnits: input.otherUnits,
+  })
+}
+
+/** Explains why a listing cannot be removed while rental transactions are still unresolved. */
+export function describeListingRemovalBlock(commitmentCount: number) {
+  return `This dress has ${commitmentCount} existing rental ${commitmentCount === 1 ? "commitment" : "commitments"}. Resolve ${commitmentCount === 1 ? "this transaction" : "these transactions"} before removing the listing. You may pause new rentals in the meantime.`
+}
+
+/** True when the physical return happened before the agreed end date's Manila deadline. */
+export function isEarlyReturn(returnedAt: Date | string, endDate: string) {
+  const returned = returnedAt instanceof Date ? returnedAt : new Date(returnedAt)
+  if (Number.isNaN(returned.getTime())) return false
+  return returned.getTime() < getReturnDeadline(endDate).getTime()
+}
 
 export const ALLOWED_RENTAL_TRANSITIONS: Record<RentalStatus, readonly RentalStatus[]> = {
   "Pending Approval": ["Approved", "Declined", "Cancelled"],

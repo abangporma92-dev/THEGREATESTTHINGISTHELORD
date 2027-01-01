@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation"
 import { authClient } from "@/lib/auth/client"
 import { updateOwnerShopDescription } from "@/lib/account-actions"
 import {
+  type DamageReportInput,
   type Item,
   type Notification,
   type RentalMessage,
@@ -34,7 +35,13 @@ import {
   updateOwnerCompletedRentalHistory,
   updateRentalRequestStatus,
 } from "@/lib/rental-actions"
-import { refreshStoreCatalog, removeOwnerStoreItem, updateOwnerStoreItem } from "@/lib/inventory-actions"
+import {
+  previewOwnerStoreItemDamage,
+  refreshStoreCatalog,
+  removeOwnerStoreItem,
+  reportOwnerStoreItemDamage,
+  updateOwnerStoreItem,
+} from "@/lib/inventory-actions"
 import { AppShell, type AppTab } from "@/components/abang/app-shell"
 import { SignInScreen } from "@/components/abang/sign-in-screen"
 import { SearchScreen } from "@/components/abang/search-screen"
@@ -213,6 +220,39 @@ export function RentalApp({
       return result
     } catch {
       const error = "We couldn't save this dress. Please try again."
+      setActionError(error)
+      return { success: false as const, error }
+    }
+  }
+
+  async function handlePreviewDamage(id: string, units: number) {
+    setActionError("")
+    try {
+      const result = await previewOwnerStoreItemDamage(id, units)
+      if (!result.success) {
+        setActionError(result.error)
+        return result
+      }
+      return result
+    } catch {
+      const error = "We couldn't preview this damage report. Please try again."
+      setActionError(error)
+      return { success: false as const, error }
+    }
+  }
+
+  async function handleReportDamage(id: string, input: DamageReportInput) {
+    setActionError("")
+    try {
+      const result = await reportOwnerStoreItemDamage({ itemId: id, ...input })
+      if (!result.success) {
+        setActionError(result.error)
+        return result
+      }
+      void mutateCatalog()
+      return result
+    } catch {
+      const error = "We couldn't save this damage report. Please try again."
       setActionError(error)
       return { success: false as const, error }
     }
@@ -709,6 +749,8 @@ export function RentalApp({
           notifications={notifications}
           onMarkNotificationRead={handleMarkNotificationRead}
           onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+          actionError={actionError}
+          onClearActionError={() => setActionError("")}
         />
       ) : null}
 
@@ -726,6 +768,9 @@ export function RentalApp({
           onUploadPhoto={handleUploadItemPhoto}
           onCreateItem={handleCreateItem}
           onRemoveItem={handleRemoveItem}
+          onPreviewDamage={handlePreviewDamage}
+          onReportDamage={handleReportDamage}
+          onViewRentals={() => setScreen("owner-requests")}
         />
       ) : null}
 

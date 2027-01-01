@@ -190,3 +190,55 @@ export const notifications = pgTable("notifications", {
   index("notifications_user_id_created_at_idx").on(table.userId, table.createdAt),
   check("notifications_type_check", sql`${table.type} IN ('rental_due', 'message', 'rental_completed', 'rental_request', 'rental_status')`),
 ])
+
+export const INVENTORY_CONFLICT_STATUS_VALUES = ["active", "resolved"] as const
+
+export const inventoryConflicts = pgTable("inventory_conflicts", {
+  id: text("id").primaryKey(),
+  ownerUserId: text("owner_user_id").notNull(),
+  itemId: text("item_id").notNull(),
+  reservationId: text("reservation_id").notNull(),
+  status: text("status", { enum: INVENTORY_CONFLICT_STATUS_VALUES }).notNull().default("active"),
+  requiredUnits: integer("required_units").notNull(),
+  availableUnits: integer("available_units").notNull(),
+  notificationId: text("notification_id"),
+  firstDetectedAt: timestamp("first_detected_at", { withTimezone: true }).notNull().defaultNow(),
+  lastDetectedAt: timestamp("last_detected_at", { withTimezone: true }).notNull().defaultNow(),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+}, (table) => [
+  index("inventory_conflicts_item_id_status_idx").on(table.itemId, table.status),
+  index("inventory_conflicts_reservation_id_status_idx").on(table.reservationId, table.status),
+  check("inventory_conflicts_status_check", sql`${table.status} IN ('active', 'resolved')`),
+  check("inventory_conflicts_units_check", sql`${table.requiredUnits} >= 0 AND ${table.availableUnits} >= 0`),
+])
+
+export const INVENTORY_ADJUSTMENT_KINDS = ["damage_report", "clearance_damage", "repair"] as const
+
+export const inventoryAdjustments = pgTable("inventory_adjustments", {
+  id: text("id").primaryKey(),
+  itemId: text("item_id").notNull(),
+  ownerUserId: text("owner_user_id").notNull(),
+  kind: text("kind", { enum: INVENTORY_ADJUSTMENT_KINDS }).notNull(),
+  previousDamagedCount: integer("previous_damaged_count").notNull(),
+  newDamagedCount: integer("new_damaged_count").notNull(),
+  previousInventoryCount: integer("previous_inventory_count").notNull(),
+  newInventoryCount: integer("new_inventory_count").notNull(),
+  reason: text("reason").notNull(),
+  reportedByUserId: text("reported_by_user_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  index("inventory_adjustments_item_id_created_at_idx").on(table.itemId, table.createdAt),
+  index("inventory_adjustments_owner_user_id_created_at_idx").on(table.ownerUserId, table.createdAt),
+  check("inventory_adjustments_kind_check", sql`${table.kind} IN ('damage_report', 'clearance_damage', 'repair')`),
+  check(
+    "inventory_adjustments_counts_check",
+    sql`${table.previousDamagedCount} >= 0
+      AND ${table.previousInventoryCount} >= 0
+      AND ${table.newDamagedCount} >= 0
+      AND ${table.newInventoryCount} >= 0
+      AND (
+        (${table.kind} = 'repair' AND ${table.newDamagedCount} <= ${table.previousDamagedCount} AND ${table.newInventoryCount} <= ${table.previousInventoryCount})
+        OR (${table.kind} <> 'repair' AND ${table.newDamagedCount} >= ${table.previousDamagedCount} AND ${table.newInventoryCount} = ${table.previousInventoryCount})
+      )`,
+  ),
+])

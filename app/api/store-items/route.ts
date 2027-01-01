@@ -134,6 +134,7 @@ export async function POST(request: NextRequest) {
         overdue: 0,
         inInspection: 0,
         damaged: 0,
+        conflictingReservations: 0,
       },
     }
 

@@ -12,20 +12,24 @@ import {
   type RentalMessage,
   type RentalRequest,
   type RentalStatus,
-  type ReturnCondition,
 } from "@/lib/abang"
 import { getManilaToday, requiredUnitsForBooking, type ItemCommitment } from "@/lib/rental-availability"
 import {
   DATE_RANGE_COMMITMENT_STATUSES,
   INSPECTION_STATUSES,
   PHYSICALLY_OUT_STATUSES,
-  RETURN_CONDITION_LABELS,
-  RETURN_CONDITIONS,
   canRenterCancel,
   canTransitionRentalStatus,
   getReturnDeadline,
   isMessagingOpen,
 } from "@/lib/rental-lifecycle"
+import {
+  completeRentalClearanceOperation,
+  confirmRentalPickupOperation,
+  recordRentalReturnOperation,
+  submitReturnInspectionOperation,
+} from "@/lib/rental-operations"
+import { recheckInventoryConflicts } from "@/lib/inventory-conflicts"
 import {
   notifications,
   rentalMessages,
@@ -44,7 +48,6 @@ const ACTIVE_ITEM_STATUSES = [
   ...PHYSICALLY_OUT_STATUSES,
   ...INSPECTION_STATUSES,
 ]
-const RETURN_CONDITION_OPTIONS = RETURN_CONDITIONS.map((condition) => condition.value)
 
 function isCalendarDate(value: unknown): value is string {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
@@ -62,13 +65,6 @@ const CLIENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a
 
 function readClientId(value: unknown) {
   return typeof value === "string" && CLIENT_ID_PATTERN.test(value) ? value.toLowerCase() : null
-}
-
-function readOptionalText(value: unknown, maximumLength: number) {
-  if (value === undefined || value === null) return ""
-  if (typeof value !== "string") return null
-  const trimmed = value.trim()
-  return trimmed.length <= maximumLength ? trimmed : null
 }
 
 async function getCurrentUser() {
@@ -160,6 +156,10 @@ function buildCreatedRequestResult(
       inspectionNotes: "",
       rentableAfterInspection: null,
       scheduleConflict: null,
+      pickupBlockedReason: null,
+      pickupScheduleReason: null,
+      inventoryConflict: null,
+      returnedEarly: false,
       history: [
         {
           id: `created:${requestId}`,
@@ -530,8 +530,10 @@ export async function updateRentalRequestStatus(requestIdInput: unknown, decisio
         if (!lockedItem || lockedItem.ownerUserId !== currentUser.id || !lockedItem.isActive) {
           return { success: false as const, error: "The listing is no longer active in your shop." } as const
         }
-        if (lockedItem.availability !== "Available" || lockedItem.inventoryCount - lockedItem.damagedCount <= 0) {
-          return { success: false as const, error: "This listing is currently unavailable for new rentals." } as const
+        // A paused listing stops new requests, but an existing pending request stays manageable:
+        // the owner can still approve or decline it. Only the physical rentable stock must exist.
+        if (lockedItem.inventoryCount - lockedItem.damagedCount <= 0) {
+          return { success: false as const, error: "This listing has no rentable stock right now." } as const
         }
 
         const commitments = await tx
@@ -610,10 +612,11 @@ export async function updateRentalRequestStatus(requestIdInput: unknown, decisio
         relatedRequestId: requestId,
       })
 
-      return { success: true as const }
+      return { success: true as const, itemId: request.itemId }
     })
 
     if (!updateResult.success) return updateResult
+    await recheckInventoryConflicts([updateResult.itemId])
 
     return { success: true as const, overview: await getRentalOverviewForUser(currentUser.id) }
   } catch (error) {
@@ -695,50 +698,8 @@ export async function confirmRentalPickup(requestIdInput: unknown): Promise<Acti
       return { success: false as const, error: "Only the store owner can confirm that an item was picked up." }
     }
 
-    const result = await db.transaction(async (tx) => {
-      const [request] = await tx
-        .select({
-          id: rentalRequests.id,
-          renterUserId: rentalRequests.renterUserId,
-          itemName: rentalRequests.itemName,
-          status: rentalRequests.status,
-        })
-        .from(rentalRequests)
-        .where(and(eq(rentalRequests.id, requestId), eq(rentalRequests.ownerUserId, currentUser.id)))
-        .for("update")
-      if (!request) return { success: false as const, error: "Rental request not found." } as const
-      if (!canTransitionRentalStatus(request.status, "Ongoing")) {
-        return { success: false as const, error: "Only an item marked Ready for Pickup can be confirmed as collected." } as const
-      }
-
-      const now = new Date()
-      const [updated] = await tx
-        .update(rentalRequests)
-        .set({ status: "Ongoing", pickedUpAt: now, pickedUpByUserId: currentUser.id })
-        .where(and(eq(rentalRequests.id, requestId), eq(rentalRequests.ownerUserId, currentUser.id), eq(rentalRequests.status, "Ready for Pickup")))
-        .returning({ id: rentalRequests.id })
-      if (!updated) return { success: false as const, error: "This reservation has already been updated." } as const
-
-      await insertStatusHistory(tx, {
-        requestId,
-        fromStatus: "Ready for Pickup",
-        toStatus: "Ongoing",
-        changedByUserId: currentUser.id,
-        changedByRole: "owner",
-        note: "Renter collected the item. The rental is now ongoing.",
-      })
-      await notify(tx, {
-        id: `rental-status:${requestId}:picked-up`,
-        userId: request.renterUserId,
-        type: "rental_status",
-        title: "Item pickup confirmed",
-        message: `You have collected ${request.itemName}. Please return it by the agreed return deadline.`,
-        relatedRequestId: requestId,
-      })
-      return { success: true as const }
-    })
-
-    if (!result.success) return result
+    const result = await confirmRentalPickupOperation(currentUser.id, requestId)
+    if (!result.ok) return { success: false as const, error: result.error }
     return { success: true as const, overview: await getRentalOverviewForUser(currentUser.id) }
   } catch (error) {
     console.error("[v0] Rental pickup could not be confirmed", error)
@@ -767,6 +728,7 @@ export async function cancelRentalRequest(requestIdInput: unknown, reasonInput: 
       const [request] = await tx
         .select({
           id: rentalRequests.id,
+          itemId: rentalRequests.itemId,
           renterUserId: rentalRequests.renterUserId,
           ownerUserId: rentalRequests.ownerUserId,
           itemName: rentalRequests.itemName,
@@ -828,10 +790,11 @@ export async function cancelRentalRequest(requestIdInput: unknown, reasonInput: 
           : `Your reservation for ${request.itemName} at ${request.storeName} was cancelled. Reason: ${reason}`,
         relatedRequestId: requestId,
       })
-      return { success: true as const }
+      return { success: true as const, itemId: request.itemId }
     })
 
     if (!result.success) return result
+    await recheckInventoryConflicts([result.itemId])
     return { success: true as const, overview: await getRentalOverviewForUser(currentUser.id) }
   } catch (error) {
     console.error("[v0] Rental reservation could not be cancelled", error)
@@ -852,76 +815,8 @@ export async function recordRentalReturn(requestIdInput: unknown): Promise<Actio
       return { success: false as const, error: "Only the store owner can record this return." }
     }
 
-    const returnResult = await db.transaction(async (tx) => {
-      const [reference] = await tx
-        .select({ itemId: rentalRequests.itemId })
-        .from(rentalRequests)
-        .where(and(eq(rentalRequests.id, requestId), eq(rentalRequests.ownerUserId, currentUser.id)))
-        .limit(1)
-      if (!reference) return { success: false as const, error: "Rental request not found." } as const
-
-      await tx
-        .select({ id: storeItems.id })
-        .from(storeItems)
-        .where(eq(storeItems.id, reference.itemId))
-        .for("update")
-
-      const [request] = await tx
-        .select({
-          id: rentalRequests.id,
-          renterUserId: rentalRequests.renterUserId,
-          itemName: rentalRequests.itemName,
-          status: rentalRequests.status,
-        })
-        .from(rentalRequests)
-        .where(and(eq(rentalRequests.id, requestId), eq(rentalRequests.ownerUserId, currentUser.id)))
-        .for("update")
-
-      if (!request) return { success: false as const, error: "Rental request not found." } as const
-      if (request.status === "Returned") {
-        return { success: false as const, error: "This return has already been recorded." } as const
-      }
-      if (!canTransitionRentalStatus(request.status, "Returned")) {
-        return { success: false as const, error: "Only an ongoing or overdue rental can be recorded as returned." } as const
-      }
-
-      const now = new Date()
-      const [updatedRequest] = await tx
-        .update(rentalRequests)
-        .set({ status: "Returned", returnedAt: now, returnedByUserId: currentUser.id })
-        .where(and(
-          eq(rentalRequests.id, requestId),
-          eq(rentalRequests.ownerUserId, currentUser.id),
-          eq(rentalRequests.status, request.status),
-        ))
-        .returning({ id: rentalRequests.id })
-
-      if (!updatedRequest) {
-        return { success: false as const, error: "This rental has already been updated." } as const
-      }
-
-      await insertStatusHistory(tx, {
-        requestId,
-        fromStatus: request.status,
-        toStatus: "Returned",
-        changedByUserId: currentUser.id,
-        changedByRole: "owner",
-        note: request.status === "Overdue"
-          ? "Item returned after the return deadline. Awaiting inspection."
-          : "Item physically returned. Awaiting inspection.",
-      })
-      await notify(tx, {
-        id: `rental-status:${requestId}:returned`,
-        userId: request.renterUserId,
-        type: "rental_status",
-        title: "Return recorded",
-        message: `${request.itemName} was recorded as returned. The shop will inspect its condition before completing the rental.`,
-        relatedRequestId: requestId,
-      })
-      return { success: true as const }
-    })
-
-    if (!returnResult.success) return returnResult
+    const returnResult = await recordRentalReturnOperation(currentUser.id, requestId)
+    if (!returnResult.ok) return { success: false as const, error: returnResult.error }
     return { success: true as const, overview: await getRentalOverviewForUser(currentUser.id) }
   } catch (error) {
     console.error("[v0] Rental return could not be recorded", error)
@@ -936,97 +831,12 @@ export async function submitReturnInspection(requestIdInput: unknown, input: unk
 
     const requestId = typeof requestIdInput === "string" ? requestIdInput.trim() : ""
     if (!requestId || requestId.length > 100) return { success: false as const, error: "Choose a valid rental request." }
-
-    const values = getObject(input)
-    const condition = typeof values.condition === "string" && RETURN_CONDITION_OPTIONS.includes(values.condition as ReturnCondition)
-      ? (values.condition as ReturnCondition)
-      : null
-    const componentsComplete = values.componentsComplete
-    const rentable = values.rentable
-    const missingComponents = readOptionalText(values.missingComponents, 500)
-    const damageDescription = readOptionalText(values.damageDescription, 1_000)
-    const notes = readOptionalText(values.notes, 1_000)
-
-    if (!condition) return { success: false as const, error: "Choose the condition of the returned item." }
-    if (typeof componentsComplete !== "boolean") {
-      return { success: false as const, error: "Confirm whether all components were returned." }
-    }
-    if (typeof rentable !== "boolean") {
-      return { success: false as const, error: "Confirm whether the item is fit to be rented again." }
-    }
-    if (missingComponents === null || damageDescription === null || notes === null) {
-      return { success: false as const, error: "Keep inspection notes within the allowed length." }
-    }
-    if (!componentsComplete && missingComponents.length < 2) {
-      return { success: false as const, error: "List the missing components." }
-    }
-    if (condition === "Incomplete" && componentsComplete) {
-      return { success: false as const, error: "Mark components as incomplete when the return condition is Incomplete." }
-    }
-    if (condition === "Damaged" && damageDescription.length < 2) {
-      return { success: false as const, error: "Describe the damage found on the item." }
-    }
-    if ((condition === "Damaged" || condition === "Incomplete" || !componentsComplete) && rentable) {
-      return { success: false as const, error: "A damaged or incomplete item cannot be marked fit to rent." }
-    }
     if ((await getAccountType(currentUser.id)) !== "owner") {
       return { success: false as const, error: "Only the store owner can inspect a returned item." }
     }
 
-    const result = await db.transaction(async (tx) => {
-      const [request] = await tx
-        .select({
-          id: rentalRequests.id,
-          renterUserId: rentalRequests.renterUserId,
-          itemName: rentalRequests.itemName,
-          status: rentalRequests.status,
-        })
-        .from(rentalRequests)
-        .where(and(eq(rentalRequests.id, requestId), eq(rentalRequests.ownerUserId, currentUser.id)))
-        .for("update")
-      if (!request) return { success: false as const, error: "Rental request not found." } as const
-      if (!canTransitionRentalStatus(request.status, "Clearance")) {
-        return { success: false as const, error: "Record the item return before submitting its inspection." } as const
-      }
-
-      const now = new Date()
-      const [updated] = await tx
-        .update(rentalRequests)
-        .set({
-          status: "Clearance",
-          returnCondition: condition,
-          componentsComplete,
-          missingComponents: componentsComplete ? "" : missingComponents,
-          damageDescription,
-          inspectionNotes: notes,
-          rentableAfterInspection: rentable,
-          inspectedAt: now,
-          inspectedByUserId: currentUser.id,
-        })
-        .where(and(eq(rentalRequests.id, requestId), eq(rentalRequests.ownerUserId, currentUser.id), eq(rentalRequests.status, "Returned")))
-        .returning({ id: rentalRequests.id })
-      if (!updated) return { success: false as const, error: "This return has already been inspected." } as const
-
-      await insertStatusHistory(tx, {
-        requestId,
-        fromStatus: "Returned",
-        toStatus: "Clearance",
-        changedByUserId: currentUser.id,
-        changedByRole: "owner",
-        note: `Inspection recorded: ${RETURN_CONDITION_LABELS[condition]}${componentsComplete ? ", complete components" : `, missing components (${missingComponents})`}; ${rentable ? "fit to rent again" : "not fit to rent"}.`,
-      })
-      await notify(tx, {
-        id: `rental-status:${requestId}:inspected`,
-        userId: request.renterUserId,
-        type: "rental_status",
-        title: "Return inspection recorded",
-        message: `Your return for ${request.itemName} was inspected (${RETURN_CONDITION_LABELS[condition]}). It is now awaiting clearance.`,
-        relatedRequestId: requestId,
-      })
-      return { success: true as const }
-    })
-
-    if (!result.success) return result
+    const result = await submitReturnInspectionOperation(currentUser.id, requestId, input)
+    if (!result.ok) return { success: false as const, error: result.error }
     return { success: true as const, overview: await getRentalOverviewForUser(currentUser.id) }
   } catch (error) {
     console.error("[v0] Return inspection could not be saved", error)
@@ -1048,78 +858,8 @@ export async function completeRentalClearance(requestIdInput: unknown, confirmIn
       return { success: false as const, error: "Only the store owner can complete this rental." }
     }
 
-    const completionResult = await db.transaction(async (tx) => {
-      const [request] = await tx
-        .select({
-          id: rentalRequests.id,
-          itemId: rentalRequests.itemId,
-          renterUserId: rentalRequests.renterUserId,
-          itemName: rentalRequests.itemName,
-          status: rentalRequests.status,
-          rentableAfterInspection: rentalRequests.rentableAfterInspection,
-        })
-        .from(rentalRequests)
-        .where(and(eq(rentalRequests.id, requestId), eq(rentalRequests.ownerUserId, currentUser.id)))
-        .for("update")
-
-      if (!request) return { success: false as const, error: "Rental request not found." } as const
-      if (!canTransitionRentalStatus(request.status, "Completed")) {
-        return { success: false as const, error: "Inspect the returned item and confirm clearance before completing this rental." } as const
-      }
-      if (request.rentableAfterInspection === null) {
-        return { success: false as const, error: "Complete the return inspection before completing this rental." } as const
-      }
-
-      const [item] = await tx
-        .select({ id: storeItems.id, inventoryCount: storeItems.inventoryCount, damagedCount: storeItems.damagedCount })
-        .from(storeItems)
-        .where(eq(storeItems.id, request.itemId))
-        .for("update")
-        .limit(1)
-
-      const damagedUnit = request.rentableAfterInspection === false
-      if (damagedUnit && item) {
-        await tx
-          .update(storeItems)
-          .set({ damagedCount: Math.min(item.inventoryCount, item.damagedCount + 1), updatedAt: new Date() })
-          .where(eq(storeItems.id, item.id))
-      }
-
-      const now = new Date()
-      const [updatedRequest] = await tx
-        .update(rentalRequests)
-        .set({ status: "Completed", clearedAt: now, clearedByUserId: currentUser.id, completedAt: now })
-        .where(and(eq(rentalRequests.id, requestId), eq(rentalRequests.ownerUserId, currentUser.id), eq(rentalRequests.status, "Clearance")))
-        .returning({ id: rentalRequests.id })
-
-      if (!updatedRequest) {
-        return { success: false as const, error: "This rental has already been updated." } as const
-      }
-
-      await insertStatusHistory(tx, {
-        requestId,
-        fromStatus: "Clearance",
-        toStatus: "Completed",
-        changedByUserId: currentUser.id,
-        changedByRole: "owner",
-        note: damagedUnit
-          ? "Clearance confirmed. Item is not fit to rent; the unit moved to damaged stock and stays unavailable."
-          : "Clearance confirmed. Item is fit to rent and has been released back to available stock.",
-      })
-      await notify(tx, {
-        id: `rental-completed:${requestId}:clearance`,
-        userId: request.renterUserId,
-        type: "rental_completed",
-        title: "Rental completed",
-        message: damagedUnit
-          ? `Your rental of ${request.itemName} is complete. The shop recorded an inspection note for the returned item.`
-          : `Your rental of ${request.itemName} is complete. You can now review the item.`,
-        relatedRequestId: requestId,
-      })
-      return { success: true as const }
-    })
-
-    if (!completionResult.success) return completionResult
+    const completionResult = await completeRentalClearanceOperation(currentUser.id, requestId, confirmInput)
+    if (!completionResult.ok) return { success: false as const, error: completionResult.error }
     return { success: true as const, overview: await getRentalOverviewForUser(currentUser.id) }
   } catch (error) {
     console.error("[v0] Rental could not be marked as completed", error)

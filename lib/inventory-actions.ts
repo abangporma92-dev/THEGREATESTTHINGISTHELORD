@@ -1,11 +1,20 @@
 "use server"
 
+import { randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
 import { auth } from "@/lib/auth/server"
 import { db } from "@/lib/db"
 import { userProfiles } from "@/lib/db/schema"
 import type { Availability, Item } from "@/lib/abang"
-import { deactivateOwnerStoreItem, describeSaveStoreItemFailure, getStoreCatalog, saveOwnerStoreItemChanges } from "@/lib/store-items"
+import {
+  deactivateOwnerStoreItem,
+  describeDeactivateStoreItemFailure,
+  describeSaveStoreItemFailure,
+  getStoreCatalog,
+  previewStoreItemDamage,
+  reportStoreItemDamage,
+  saveOwnerStoreItemChanges,
+} from "@/lib/store-items"
 
 export async function refreshStoreCatalog() {
   try {
@@ -22,6 +31,12 @@ function getObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null
     ? (value as Record<string, unknown>)
     : {}
+}
+
+const CLIENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+function readClientId(value: unknown) {
+  return typeof value === "string" && CLIENT_ID_PATTERN.test(value) ? value.toLowerCase() : null
 }
 
 export async function updateOwnerStoreItem(itemIdInput: unknown, changesInput: unknown) {
@@ -130,13 +145,104 @@ export async function removeOwnerStoreItem(itemIdInput: unknown) {
     }
 
     const removed = await deactivateOwnerStoreItem(session.user.id, profile.storeName, itemId)
-    if (!removed) {
-      return { success: false as const, error: "This listing is already removed or is not assigned to your store." }
+    if (!removed.ok) {
+      if (removed.reason === "active_commitments") {
+        return {
+          success: false as const,
+          error: describeDeactivateStoreItemFailure(removed),
+          unresolvedCount: removed.commitmentCount,
+          relatedRequestIds: removed.requestIds,
+        }
+      }
+      return { success: false as const, error: describeDeactivateStoreItemFailure(removed) }
     }
 
     return { success: true as const }
   } catch (error) {
     console.error("[v0] Owner listing removal failed", error)
     return { success: false as const, error: "We couldn't remove this dress. Please try again." }
+  }
+}
+
+export async function previewOwnerStoreItemDamage(itemIdInput: unknown, unitsInput: unknown) {
+  try {
+    const { data: session } = await auth.getSession()
+    if (!session?.user) return { success: false as const, error: "Your session expired. Sign in again to manage dresses." }
+
+    const itemId = typeof itemIdInput === "string" ? itemIdInput.trim() : ""
+    if (!itemId || itemId.length > 120) {
+      return { success: false as const, error: "Choose a valid dress to update." }
+    }
+    if (typeof unitsInput !== "number" || !Number.isInteger(unitsInput) || unitsInput < 1 || unitsInput > 1_000) {
+      return { success: false as const, error: "Choose between 1 and 1,000 damaged units to report." }
+    }
+
+    const [profile] = await db
+      .select({ accountType: userProfiles.accountType, storeName: userProfiles.storeName })
+      .from(userProfiles)
+      .where(eq(userProfiles.userId, session.user.id))
+      .limit(1)
+    if (profile?.accountType !== "owner" || !profile.storeName) {
+      return { success: false as const, error: "Only store owners can manage dresses." }
+    }
+
+    const result = await previewStoreItemDamage(session.user.id, profile.storeName, itemId, unitsInput)
+    if (!result.ok) return { success: false as const, error: result.error }
+    return { success: true as const, preview: result.preview }
+  } catch (error) {
+    console.error("[v0] Damage report preview failed", error)
+    return { success: false as const, error: "We couldn't preview this damage report. Please try again." }
+  }
+}
+
+export async function reportOwnerStoreItemDamage(input: unknown) {
+  try {
+    const { data: session } = await auth.getSession()
+    if (!session?.user) return { success: false as const, error: "Your session expired. Sign in again to manage dresses." }
+
+    const values = getObject(input)
+    const itemId = typeof values.itemId === "string" ? values.itemId.trim() : ""
+    if (!itemId || itemId.length > 120) {
+      return { success: false as const, error: "Choose a valid dress to update." }
+    }
+    const units = values.units
+    if (typeof units !== "number" || !Number.isInteger(units) || units < 1 || units > 1_000) {
+      return { success: false as const, error: "Choose between 1 and 1,000 damaged units to report." }
+    }
+    const reason = typeof values.reason === "string" ? values.reason.trim() : ""
+    if (reason.length < 2 || reason.length > 500) {
+      return { success: false as const, error: "Describe the damage in 2 to 500 characters." }
+    }
+    if (values.confirmed !== true) {
+      return { success: false as const, error: "Confirm the damage report before saving it." }
+    }
+    const clientRequestId = readClientId(values.clientRequestId) ?? randomUUID()
+
+    const [profile] = await db
+      .select({ accountType: userProfiles.accountType, storeName: userProfiles.storeName })
+      .from(userProfiles)
+      .where(eq(userProfiles.userId, session.user.id))
+      .limit(1)
+    if (profile?.accountType !== "owner" || !profile.storeName) {
+      return { success: false as const, error: "Only store owners can manage dresses." }
+    }
+
+    const result = await reportStoreItemDamage(session.user.id, profile.storeName, {
+      itemId,
+      units,
+      reason,
+      clientRequestId,
+      confirmed: true,
+    })
+    if (!result.ok) return { success: false as const, error: result.error }
+    return {
+      success: true as const,
+      damagedBefore: result.damagedBefore,
+      damagedAfter: result.damagedAfter,
+      alreadyRecorded: result.alreadyRecorded,
+    }
+  } catch (error) {
+    console.error("[v0] Damage report failed", error)
+    return { success: false as const, error: "We couldn't save this damage report. Please try again." }
   }
 }

@@ -1,6 +1,6 @@
 import "server-only"
 
-import { and, asc, desc, eq, gte, inArray, isNull, lte, lt, or, sql } from "drizzle-orm"
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm"
 import { db } from "@/lib/db"
 import {
   notifications,
@@ -8,149 +8,21 @@ import {
   rentalRequests,
   rentalReviews,
   rentalStatusHistory,
+  storeItems,
 } from "@/lib/db/schema"
 import type { RentalMessage, RentalOverview, RentalStatus, RentalStatusEvent, ShopRatingSummary } from "@/lib/abang"
-import { addCalendarDays, getManilaToday } from "@/lib/rental-availability"
-import { getReturnDeadline } from "@/lib/rental-lifecycle"
-
-function formatCalendarDate(date: string) {
-  return new Intl.DateTimeFormat("en-PH", {
-    timeZone: "UTC",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  }).format(new Date(`${date}T12:00:00.000Z`))
-}
-
-async function syncOverdueRentals(today: string) {
-  const now = new Date()
-  const overdueRequests = await db
-    .update(rentalRequests)
-    .set({ status: "Overdue", overdueRecordedAt: now })
-    .where(and(eq(rentalRequests.status, "Ongoing"), lt(rentalRequests.returnDeadline, now)))
-    .returning({
-      id: rentalRequests.id,
-      renterUserId: rentalRequests.renterUserId,
-      ownerUserId: rentalRequests.ownerUserId,
-      itemId: rentalRequests.itemId,
-      itemName: rentalRequests.itemName,
-      storeName: rentalRequests.storeName,
-      customerName: rentalRequests.customerName,
-      endDate: rentalRequests.endDate,
-    })
-
-  for (const request of overdueRequests) {
-    const dueLabel = formatCalendarDate(request.endDate)
-    await db.insert(rentalStatusHistory).values({
-      id: `overdue:${request.id}`,
-      requestId: request.id,
-      fromStatus: "Ongoing",
-      toStatus: "Overdue",
-      changedByRole: "system",
-      note: `Return deadline ${dueLabel} (11:59 PM Manila) passed.`,
-      createdAt: now,
-    }).onConflictDoNothing()
-
-    await db.insert(notifications).values([
-      {
-        id: `overdue:${request.id}:${request.renterUserId}`,
-        userId: request.renterUserId,
-        type: "rental_due" as const,
-        title: "Rental overdue",
-        message: `${request.itemName} was due back on ${dueLabel}. Please coordinate with ${request.storeName} to return it.`,
-        relatedRequestId: request.id,
-      },
-      {
-        id: `overdue:${request.id}:${request.ownerUserId}`,
-        userId: request.ownerUserId,
-        type: "rental_due" as const,
-        title: "Rental overdue",
-        message: `${request.itemName} from ${request.customerName} passed its ${dueLabel} return deadline. The unit stays unavailable until returned.`,
-        relatedRequestId: request.id,
-      },
-    ]).onConflictDoNothing()
-
-    const conflictingReservations = await db
-      .select({
-        id: rentalRequests.id,
-        startDate: rentalRequests.startDate,
-        endDate: rentalRequests.endDate,
-      })
-      .from(rentalRequests)
-      .where(
-        and(
-          eq(rentalRequests.itemId, request.itemId),
-          inArray(rentalRequests.status, ["Approved", "Ready for Pickup"]),
-          gte(rentalRequests.endDate, today),
-        ),
-      )
-
-    const conflictNotifications = conflictingReservations
-      .filter((reservation) => reservation.id !== request.id)
-      .map((reservation) => ({
-        id: `overdue-conflict:${request.id}:${reservation.id}`,
-        userId: request.ownerUserId,
-        type: "rental_status" as const,
-        title: "Overdue rental conflicts with an upcoming reservation",
-        message: `${request.itemName} is still out with ${request.customerName} (due ${dueLabel}) and overlaps the reservation for ${formatCalendarDate(reservation.startDate)}–${formatCalendarDate(reservation.endDate)}. Resolve the conflict before pickup.`,
-        relatedRequestId: request.id,
-      }))
-    if (conflictNotifications.length > 0) {
-      await db.insert(notifications).values(conflictNotifications).onConflictDoNothing()
-    }
-  }
-}
-
-async function ensureUpcomingReturnNotifications(today: string) {
-  const dueThrough = addCalendarDays(today, 2)
-  const dueRequests = await db
-    .select({
-      id: rentalRequests.id,
-      renterUserId: rentalRequests.renterUserId,
-      ownerUserId: rentalRequests.ownerUserId,
-      itemName: rentalRequests.itemName,
-      customerName: rentalRequests.customerName,
-      endDate: rentalRequests.endDate,
-    })
-    .from(rentalRequests)
-    .where(
-      and(
-        eq(rentalRequests.status, "Ongoing"),
-        gte(rentalRequests.endDate, today),
-        lte(rentalRequests.endDate, dueThrough),
-      ),
-    )
-
-  if (dueRequests.length === 0) return
-
-  const dueNotifications = dueRequests.flatMap((request) => [
-    {
-      id: `rental-due:${request.id}:${request.renterUserId}:${request.endDate}`,
-      userId: request.renterUserId,
-      type: "rental_due" as const,
-      title: "Return deadline approaching",
-      message: `${request.itemName} is due back on ${formatCalendarDate(request.endDate)} by 11:59 PM Manila time.`,
-      relatedRequestId: request.id,
-    },
-    {
-      id: `rental-due:${request.id}:${request.ownerUserId}:${request.endDate}`,
-      userId: request.ownerUserId,
-      type: "rental_due" as const,
-      title: "Return deadline approaching",
-      message: `${request.itemName} from ${request.customerName} is due back on ${formatCalendarDate(request.endDate)} by 11:59 PM Manila time.`,
-      relatedRequestId: request.id,
-    },
-  ])
-
-  await db.insert(notifications).values(dueNotifications).onConflictDoNothing()
-}
-
-async function syncRentalLifecycle(createDueNotifications: boolean) {
-  const today = getManilaToday()
-  await syncOverdueRentals(today)
-  if (createDueNotifications) await ensureUpcomingReturnNotifications(today)
-  return today
-}
+import {
+  RESERVATION_CONFLICT_STATUSES,
+  findUnfulfillableReservationsForInventory,
+} from "@/lib/rental-availability"
+import {
+  HELD_UNIT_STATUSES,
+  describePickupInventoryBlock,
+  describePickupScheduleBlock,
+  getReturnDeadline,
+  isEarlyReturn,
+} from "@/lib/rental-lifecycle"
+import { syncRentalLifecycle } from "@/lib/rental-sync"
 
 export async function getOwnerShopRating(ownerUserId: string): Promise<ShopRatingSummary> {
   const [summary] = await db
@@ -199,6 +71,59 @@ export async function getRentalOverviewForUser(
       .orderBy(desc(rentalRequests.createdAt)),
     includeShopRating ? getOwnerShopRating(userId) : Promise.resolve(undefined),
   ])
+
+  const ownerItemIds = Array.from(new Set(
+    rows.filter((request) => request.ownerUserId === userId).map((request) => request.itemId),
+  ))
+  const ownerStockRows = ownerItemIds.length === 0
+    ? []
+    : await db
+        .select({ id: storeItems.id, inventoryCount: storeItems.inventoryCount, damagedCount: storeItems.damagedCount })
+        .from(storeItems)
+        .where(inArray(storeItems.id, ownerItemIds))
+  const ownerStockByItem = new Map(ownerStockRows.map((row) => [row.id, row]))
+
+  type OwnerItemContext = {
+    stock: (typeof ownerStockRows)[number] | undefined
+    requests: typeof rows
+    unfulfillable: ReturnType<typeof findUnfulfillableReservationsForInventory>
+  }
+  const ownerItemRequests = new Map<string, typeof rows>()
+  for (const request of rows) {
+    if (request.ownerUserId !== userId) continue
+    const list = ownerItemRequests.get(request.itemId) ?? []
+    list.push(request)
+    ownerItemRequests.set(request.itemId, list)
+  }
+  const ownerItemContexts = new Map<string, OwnerItemContext>()
+  for (const [itemId, itemRequests] of ownerItemRequests) {
+    const stock = ownerStockByItem.get(itemId)
+    const heldCommitments = itemRequests
+      .filter((candidate) => (HELD_UNIT_STATUSES as readonly string[]).includes(candidate.status))
+      .map((candidate) => ({
+        status: candidate.status,
+        startDate: candidate.startDate,
+        endDate: candidate.endDate,
+      }))
+    const reservations = itemRequests
+      .filter((candidate) => (RESERVATION_CONFLICT_STATUSES as readonly string[]).includes(candidate.status))
+      .map((candidate) => ({
+        id: candidate.id,
+        status: candidate.status,
+        startDate: candidate.startDate,
+        endDate: candidate.endDate,
+      }))
+    const unfulfillable = stock
+      ? findUnfulfillableReservationsForInventory({
+          inventoryCount: stock.inventoryCount,
+          damagedCount: stock.damagedCount,
+          heldCommitments,
+          reservations,
+          today,
+        })
+      : []
+    ownerItemContexts.set(itemId, { stock, requests: itemRequests, unfulfillable })
+  }
 
   const requestIds = rows.map((request) => request.id)
   const renterUserIds = Array.from(new Set(
@@ -337,15 +262,25 @@ export async function getRentalOverviewForUser(
         ? ratingsByRenter.get(request.renterUserId)
         : undefined
 
-      // Overdue units can block an upcoming reservation for the same item. Alert the owner in the UI.
+      // The remaining rentable units are compared with overlapping approved / ready
+      // reservations per item, so overdue units, damage, and other stock changes surface
+      // consistently on the owner's rental management screen.
+      const ownerContext = request.ownerUserId === userId ? ownerItemContexts.get(request.itemId) : undefined
+      const inventoryConflictEntry = ownerContext?.unfulfillable.find((candidate) => candidate.id === request.id)
       const conflicting = request.ownerUserId === userId && request.status === "Overdue"
-        ? rows.find((candidate) =>
-            candidate.id !== request.id
-            && candidate.itemId === request.itemId
-            && (candidate.status === "Approved" || candidate.status === "Ready for Pickup")
-            && candidate.endDate >= today,
-          )
+        ? ownerContext?.unfulfillable[0]
         : undefined
+      const pickupBlockedReason = request.ownerUserId === userId && request.status === "Ready for Pickup" && ownerContext?.stock
+        ? describePickupInventoryBlock({
+            itemName: request.itemName,
+            inventoryCount: ownerContext.stock.inventoryCount,
+            damagedCount: ownerContext.stock.damagedCount,
+            otherUnits: ownerContext.requests.filter((candidate) => candidate.id !== request.id),
+          })
+        : null
+      const pickupScheduleReason = request.ownerUserId === userId && request.status === "Ready for Pickup"
+        ? describePickupScheduleBlock({ startDate: request.startDate, endDate: request.endDate, today })
+        : null
 
       return {
         id: request.id,
@@ -376,6 +311,12 @@ export async function getRentalOverviewForUser(
         scheduleConflict: conflicting
           ? `${conflicting.startDate} to ${conflicting.endDate} (${conflicting.status})`
           : null,
+        pickupBlockedReason,
+        pickupScheduleReason,
+        inventoryConflict: inventoryConflictEntry && ownerContext
+          ? { requiredUnits: inventoryConflictEntry.peakConcurrentReservations, availableUnits: inventoryConflictEntry.availableUnits }
+          : null,
+        returnedEarly: request.returnedAt ? isEarlyReturn(request.returnedAt, request.endDate) : false,
         history: historyByRequest.get(request.id) ?? [],
         ownerArchived: request.ownerUserId === userId && request.ownerArchivedAt !== null,
         chatArchived: request.renterUserId === userId && request.renterChatArchivedAt !== null,

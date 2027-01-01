@@ -1,17 +1,32 @@
 "use client"
 
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react"
-import { ImagePlus, LoaderCircle, Plus, Search, Star, Store, Trash2, X } from "lucide-react"
+import { AlertTriangle, ImagePlus, LoaderCircle, Plus, Search, Star, Store, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
-import { getItemAvailability, type Availability, type Item, type Notification, type ShopRatingSummary } from "@/lib/abang"
+import {
+  formatDateRange,
+  getItemAvailability,
+  type Availability,
+  type DamageReportInput,
+  type DamageReportPreview,
+  type Item,
+  type Notification,
+  type ShopRatingSummary,
+} from "@/lib/abang"
 import { NotificationCenter } from "./notification-center"
 import { StatusBadge } from "./ui"
 
-export type OwnerActionResult = { success: true } | { success: false; error: string }
+export type OwnerActionResult =
+  | { success: true }
+  | { success: false; error: string; unresolvedCount?: number; relatedRequestIds?: string[] }
 export type OwnerItemChanges = Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">> & {
   damagedCount?: number
 }
+export type DamageReportPreviewResult = { success: true; preview: DamageReportPreview } | { success: false; error: string }
+export type DamageReportResult =
+  | { success: true; damagedBefore: number; damagedAfter: number; alreadyRecorded: boolean }
+  | { success: false; error: string }
 export type NewStoreItemInput = {
   name: string
   description: string
@@ -40,6 +55,9 @@ export function OwnerItemsScreen({
   onUploadPhoto,
   onCreateItem,
   onRemoveItem,
+  onPreviewDamage,
+  onReportDamage,
+  onViewRentals,
 }: {
   shopName: string
   shopDescription: string
@@ -53,6 +71,9 @@ export function OwnerItemsScreen({
   onUploadPhoto: (id: string, file: File) => Promise<OwnerActionResult>
   onCreateItem: (input: NewStoreItemInput) => Promise<NewStoreItemResult>
   onRemoveItem: (id: string) => Promise<OwnerActionResult>
+  onPreviewDamage: (id: string, units: number) => Promise<DamageReportPreviewResult>
+  onReportDamage: (id: string, input: DamageReportInput) => Promise<DamageReportResult>
+  onViewRentals: () => void
 }) {
   const [showCreateForm, setShowCreateForm] = useState(false)
   const [shopQuery, setShopQuery] = useState("")
@@ -261,6 +282,9 @@ export function OwnerItemsScreen({
               onUpdateItem={onUpdateItem}
               onUploadPhoto={onUploadPhoto}
               onRemoveItem={onRemoveItem}
+              onPreviewDamage={onPreviewDamage}
+              onReportDamage={onReportDamage}
+              onViewRentals={onViewRentals}
             />
           ))}
         </ul>
@@ -420,13 +444,20 @@ function OwnerItemCard({
   onUpdateItem,
   onUploadPhoto,
   onRemoveItem,
+  onPreviewDamage,
+  onReportDamage,
+  onViewRentals,
 }: {
   item: Item
   onUpdateItem: (id: string, changes: OwnerItemChanges) => Promise<OwnerActionResult>
   onUploadPhoto: (id: string, file: File) => Promise<OwnerActionResult>
   onRemoveItem: (id: string) => Promise<OwnerActionResult>
+  onPreviewDamage: (id: string, units: number) => Promise<DamageReportPreviewResult>
+  onReportDamage: (id: string, input: DamageReportInput) => Promise<DamageReportResult>
+  onViewRentals: () => void
 }) {
   const fileRef = useRef<HTMLInputElement>(null)
+  const damageRequestIdRef = useRef<string | null>(null)
   const [descriptionDraft, setDescriptionDraft] = useState(item.description)
   const [priceDraft, setPriceDraft] = useState(String(item.pricePerDay))
   const [inventoryDraft, setInventoryDraft] = useState(String(item.inventoryCount))
@@ -434,8 +465,17 @@ function OwnerItemCard({
   const [isSaving, setIsSaving] = useState(false)
   const [isRemoving, setIsRemoving] = useState(false)
   const [confirmRemoval, setConfirmRemoval] = useState(false)
+  const [removalRequestIds, setRemovalRequestIds] = useState<string[]>([])
   const [itemError, setItemError] = useState("")
   const [statusMessage, setStatusMessage] = useState("")
+  const [showDamageForm, setShowDamageForm] = useState(false)
+  const [damageUnitsDraft, setDamageUnitsDraft] = useState("1")
+  const [damageReason, setDamageReason] = useState("")
+  const [damagePreview, setDamagePreview] = useState<DamageReportPreview | null>(null)
+  const [damageError, setDamageError] = useState("")
+  const [damageStatus, setDamageStatus] = useState("")
+  const [isPreviewingDamage, setIsPreviewingDamage] = useState(false)
+  const [isReportingDamage, setIsReportingDamage] = useState(false)
   const itemReviewCount = item.reviews.filter((review) => review.reviewType === "item").length
   const itemRatingAverage = itemReviewCount
     ? item.reviews.reduce((total, review) => total + (review.reviewType === "item" ? review.rating : 0), 0) / itemReviewCount
@@ -506,15 +546,114 @@ function OwnerItemCard({
     await persist({ availability: nextAvailability }, "Availability saved.")
   }
 
+  const currentDamagedCount = item.stock?.damaged ?? 0
+  const reportableUnits = item.stock?.availableNow ?? 0
+
+  function resetDamageForm() {
+    setShowDamageForm(false)
+    setDamagePreview(null)
+    setDamageUnitsDraft("1")
+    setDamageReason("")
+    setDamageError("")
+    damageRequestIdRef.current = null
+  }
+
+  function changeDamageUnits(value: string) {
+    setDamageUnitsDraft(value)
+    setDamagePreview(null)
+    setDamageError("")
+    damageRequestIdRef.current = null
+  }
+
+  function changeDamageReason(value: string) {
+    setDamageReason(value)
+    setDamagePreview(null)
+    setDamageError("")
+    damageRequestIdRef.current = null
+  }
+
+  async function reviewDamageReport() {
+    if (isPreviewingDamage || isReportingDamage) return
+    const units = Number(damageUnitsDraft)
+    const reason = damageReason.trim()
+    if (!Number.isInteger(units) || units < 1) {
+      setDamageError("Choose at least 1 damaged unit.")
+      return
+    }
+    if (units > reportableUnits) {
+      setDamageError(`Only ${reportableUnits} rentable ${reportableUnits === 1 ? "unit is" : "units are"} in the shop right now, so at most ${reportableUnits} can be reported as newly damaged.`)
+      return
+    }
+    if (reason.length < 2) {
+      setDamageError("Describe the damage before reporting it.")
+      return
+    }
+    if (reason.length > 500) {
+      setDamageError("Keep the damage description within 500 characters.")
+      return
+    }
+    setIsPreviewingDamage(true)
+    setDamageError("")
+    try {
+      const result = await onPreviewDamage(item.id, units)
+      if (!result.success) {
+        setDamageError(result.error)
+        return
+      }
+      setDamagePreview(result.preview)
+    } catch {
+      setDamageError("We couldn't preview this damage report. Please try again.")
+    } finally {
+      setIsPreviewingDamage(false)
+    }
+  }
+
+  async function confirmDamageReport() {
+    if (!damagePreview || isReportingDamage) return
+    const units = Number(damageUnitsDraft)
+    const reason = damageReason.trim()
+    if (!Number.isInteger(units) || units < 1 || reason.length < 2) {
+      setDamageError("Review the units and damage description before confirming.")
+      return
+    }
+    setIsReportingDamage(true)
+    setDamageError("")
+    damageRequestIdRef.current ??= crypto.randomUUID()
+    try {
+      const result = await onReportDamage(item.id, {
+        units,
+        reason,
+        clientRequestId: damageRequestIdRef.current,
+        confirmed: true,
+      })
+      if (!result.success) {
+        setDamageError(result.error)
+        return
+      }
+      setDamageStatus(`Damage reported: ${result.damagedBefore} → ${result.damagedAfter} damaged ${result.damagedAfter === 1 ? "unit" : "units"}. Existing reservations were preserved.`)
+      setShowDamageForm(false)
+      setDamagePreview(null)
+      setDamageUnitsDraft("1")
+      setDamageReason("")
+      damageRequestIdRef.current = null
+      setItemError("")
+      setStatusMessage("")
+    } catch {
+      setDamageError("We couldn't save this damage report. Please try again.")
+    } finally {
+      setIsReportingDamage(false)
+    }
+  }
+
   async function saveDamagedCount() {
     const damagedCount = Number(damagedDraft)
-    if (!Number.isInteger(damagedCount) || damagedCount < 0 || damagedCount > item.inventoryCount) {
-      setItemError(`Set damaged or unrentable units between 0 and ${item.inventoryCount}.`)
+    if (!Number.isInteger(damagedCount) || damagedCount < 0 || damagedCount > currentDamagedCount) {
+      setItemError(`Choose between 0 and ${currentDamagedCount} repaired units. Use Report damage to record newly damaged units.`)
       setStatusMessage("")
       return
     }
-    if (damagedCount !== (item.stock?.damaged ?? 0)) {
-      await persist({ damagedCount }, "Damaged stock count saved.")
+    if (damagedCount !== currentDamagedCount) {
+      await persist({ damagedCount }, "Damaged stock count updated after repair.")
     }
   }
 
@@ -549,17 +688,19 @@ function OwnerItemCard({
     setIsRemoving(true)
     setItemError("")
     setStatusMessage("")
+    setRemovalRequestIds([])
     try {
       const result = await onRemoveItem(item.id)
       if (!result.success) {
         setItemError(result.error)
+        setRemovalRequestIds(result.relatedRequestIds ?? [])
         return
       }
+      setConfirmRemoval(false)
     } catch {
       setItemError("We couldn't remove this dress. Please try again.")
     } finally {
       setIsRemoving(false)
-      setConfirmRemoval(false)
     }
   }
 
@@ -623,18 +764,104 @@ function OwnerItemCard({
             <StockCell label="In inspection" value={item.stock.inInspection} />
             <StockCell label="Damaged / unrentable" value={item.stock.damaged} />
           </dl>
+          {item.stock.conflictingReservations > 0 ? (
+            <p role="alert" className="mt-2 flex gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 px-2 py-1.5 text-[9px] font-medium leading-relaxed text-amber-800">
+              <AlertTriangle aria-hidden="true" className="mt-0.5 size-3 shrink-0" />
+              <span>
+                {item.stock.conflictingReservations} upcoming {item.stock.conflictingReservations === 1 ? "reservation cannot" : "reservations cannot"} all be covered by the {item.stock.availableNow} rentable {item.stock.availableNow === 1 ? "unit" : "units"} free right now. Existing reservations were preserved. Resolve the shortage before pickup.
+              </span>
+            </p>
+          ) : null}
           <div className="mt-2 flex items-end gap-2">
             <label className="grid min-w-0 flex-1 gap-1 text-[9px] font-medium text-muted-foreground">
-              Damaged / unrentable units
-              <input type="number" min={0} max={item.inventoryCount} step={1} inputMode="numeric" value={damagedDraft} onChange={(event) => setDamagedDraft(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
+              Damaged / unrentable units (after repair)
+              <input type="number" min={0} max={currentDamagedCount} step={1} inputMode="numeric" value={damagedDraft} onChange={(event) => setDamagedDraft(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
             </label>
-            <button type="button" disabled={isSaving || isRemoving} onClick={saveDamagedCount} className="min-h-8 rounded-full bg-secondary px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
-              Save damaged
+            <button type="button" disabled={isSaving || isRemoving || currentDamagedCount === 0} onClick={saveDamagedCount} className="min-h-8 rounded-full bg-secondary px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
+              Save repaired
             </button>
           </div>
           <p className="mt-1.5 text-[9px] leading-relaxed text-muted-foreground">
-            Damaged items returned from clearance are added here automatically. Lower this count once a unit is repaired and fit to rent again.
+            Damaged items returned from clearance are added here automatically. Lower this count only when a unit is repaired and fit to rent again. Use Report damage, with a description and confirmation, for newly discovered damage.
           </p>
+          <div className="mt-2 border-t border-border pt-2">
+            {showDamageForm ? (
+              <div className="flex flex-col gap-2 rounded-lg bg-card p-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-semibold text-foreground">Report newly discovered damage</p>
+                    <p className="mt-0.5 text-[9px] leading-relaxed text-muted-foreground">
+                      Records the real physical condition of the dress. Existing reservations are kept and any resulting shortage is reported to you.
+                    </p>
+                  </div>
+                  <button type="button" aria-label="Close damage report" disabled={isReportingDamage} onClick={resetDamageForm} className="grid size-7 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted disabled:opacity-50">
+                    <X aria-hidden="true" className="size-3.5" />
+                  </button>
+                </div>
+                {reportableUnits === 0 ? (
+                  <p className="rounded-lg bg-muted px-2 py-1.5 text-[9px] leading-relaxed text-muted-foreground">
+                    No rentable unit is in the shop right now. A unit that is out with a renter, awaiting inspection, or already recorded as damaged cannot be reported as a newly damaged in-shop unit.
+                  </p>
+                ) : (
+                  <>
+                    <div className="grid gap-2 sm:grid-cols-[120px_minmax(0,1fr)]">
+                      <label className="grid min-w-0 gap-1 text-[9px] font-medium text-muted-foreground">
+                        Damaged units discovered
+                        <input type="number" min={1} max={reportableUnits} step={1} inputMode="numeric" value={damageUnitsDraft} onChange={(event) => changeDamageUnits(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
+                        <span className="text-[8px] font-normal">Up to {reportableUnits} in-shop rentable {reportableUnits === 1 ? "unit" : "units"}</span>
+                      </label>
+                      <label className="grid min-w-0 gap-1 text-[9px] font-medium text-muted-foreground">
+                        Damage description (required)
+                        <textarea rows={2} maxLength={500} value={damageReason} onChange={(event) => changeDamageReason(event.target.value)} placeholder="For example, a tear along the hem discovered during inspection." className="w-full min-w-0 resize-y rounded-lg border border-input bg-background px-2 py-1.5 text-[10px] leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
+                      </label>
+                    </div>
+                    {damageError ? <p role="alert" className="rounded-lg bg-destructive/10 px-2 py-1.5 text-[9px] text-destructive">{damageError}</p> : null}
+                    {damagePreview ? (
+                      <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-2 text-[9px] leading-relaxed text-foreground">
+                        <p className="font-semibold text-amber-800">Inventory consequences before confirming</p>
+                        <p className="mt-1">Damaged units: {damagePreview.currentDamaged} → {damagePreview.newDamaged} of {damagePreview.inventoryCount} total.</p>
+                        <p>Rentable units available now: {damagePreview.availableBefore} → {damagePreview.availableAfter}.</p>
+                        {damagePreview.affectedReservations.length > 0 ? (
+                          <>
+                            <p className="mt-1 font-medium text-amber-800">
+                              {damagePreview.affectedReservations.length} existing {damagePreview.affectedReservations.length === 1 ? "reservation will be" : "reservations will be"} short of stock. They are preserved for follow-up:
+                            </p>
+                            <ul className="mt-1 flex flex-col gap-1">
+                              {damagePreview.affectedReservations.map((reservation) => (
+                                <li key={reservation.id} className="rounded-md bg-card px-2 py-1">
+                                  {reservation.customerName} · {formatDateRange(reservation.startDate, reservation.endDate)} ({reservation.status}) — needs {reservation.requiredUnits} {reservation.requiredUnits === 1 ? "unit" : "units"}
+                                </li>
+                              ))}
+                            </ul>
+                          </>
+                        ) : (
+                          <p className="mt-1">Existing approved and ready-for-pickup reservations remain covered.</p>
+                        )}
+                        <div className="mt-2 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                          <button type="button" disabled={isReportingDamage} onClick={() => setDamagePreview(null)} className="min-h-8 rounded-full border border-border bg-background px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
+                            Edit report
+                          </button>
+                          <button type="button" disabled={isReportingDamage} onClick={confirmDamageReport} className="min-h-8 rounded-full bg-destructive px-3 text-[9px] font-semibold text-white disabled:opacity-50">
+                            {isReportingDamage ? "Saving…" : "Confirm damage report"}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button type="button" disabled={isPreviewingDamage || isReportingDamage} onClick={reviewDamageReport} className="min-h-8 self-start rounded-full bg-secondary px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
+                        {isPreviewingDamage ? "Checking…" : "Review inventory consequences"}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            ) : (
+              <button type="button" disabled={isSaving || isRemoving} onClick={() => { setShowDamageForm(true); setDamageError(""); setDamagePreview(null) }} className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-background px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
+                <AlertTriangle aria-hidden="true" className="size-3" />
+                Report damage
+              </button>
+            )}
+          </div>
+          {damageStatus ? <p role="status" className="mt-2 text-[9px] font-medium text-muted-foreground">{damageStatus}</p> : null}
         </section>
       ) : null}
 
@@ -651,22 +878,36 @@ function OwnerItemCard({
         </button>
       </div>
 
-      {itemError ? <p role="alert" className="mt-2 rounded-xl bg-destructive/10 px-3 py-2 text-[10px] text-destructive">{itemError}</p> : null}
+      <p className="mt-1 text-[9px] leading-relaxed text-muted-foreground">
+        {item.availability === "Available"
+          ? "Pausing stops new rental requests. Existing reservations and active rentals stay accessible and are never cancelled."
+          : "New requests are paused. Resume rentals to accept new requests; existing reservations stay active."}
+      </p>
+
+      {itemError && !confirmRemoval ? <p role="alert" className="mt-2 rounded-xl bg-destructive/10 px-3 py-2 text-[10px] text-destructive">{itemError}</p> : null}
       {statusMessage ? <p role="status" className="mt-2 text-[10px] font-medium text-muted-foreground">{statusMessage}</p> : null}
 
       <div className="mt-3 border-t border-border pt-3">
         {confirmRemoval ? (
           <div className="flex flex-col gap-2 rounded-xl bg-muted p-3">
-            <p className="text-[9px] leading-relaxed text-foreground">Remove this dress from new rentals? Existing rental history will stay saved.</p>
+            <p className="text-[9px] leading-relaxed text-foreground">
+              Archive this dress from your active listings? A listing can only be removed when no pending, approved, ready-for-pickup, ongoing, overdue, returned, or clearance transactions remain. Completed rental history, customer transactions, ratings, reviews, messages, inspection records, inventory records, and notification history stay saved.
+            </p>
+            {itemError ? <p role="alert" className="rounded-lg bg-destructive/10 px-2 py-1.5 text-[9px] text-destructive">{itemError}</p> : null}
+            {removalRequestIds.length > 0 ? (
+              <button type="button" onClick={() => { setConfirmRemoval(false); setRemovalRequestIds([]); setItemError(""); onViewRentals() }} className="min-h-8 w-full rounded-full border border-primary/40 bg-card px-3 text-[9px] font-semibold text-primary">
+                View {removalRequestIds.length} related rental {removalRequestIds.length === 1 ? "transaction" : "transactions"}
+              </button>
+            ) : null}
             <div className="flex gap-2">
-              <button type="button" disabled={isRemoving} onClick={() => setConfirmRemoval(false)} className="min-h-8 flex-1 rounded-full border border-border bg-card text-[9px] font-semibold text-foreground">Keep listing</button>
+              <button type="button" disabled={isRemoving} onClick={() => { setConfirmRemoval(false); setRemovalRequestIds([]); setItemError("") }} className="min-h-8 flex-1 rounded-full border border-border bg-card text-[9px] font-semibold text-foreground">Keep listing</button>
               <button type="button" disabled={isRemoving} onClick={removeListing} className="min-h-8 flex-1 rounded-full bg-destructive px-3 text-[9px] font-semibold text-white disabled:opacity-50">
                 {isRemoving ? "Removing…" : "Remove listing"}
               </button>
             </div>
           </div>
         ) : (
-          <button type="button" disabled={isSaving || isRemoving} onClick={() => setConfirmRemoval(true)} className="inline-flex min-h-8 items-center gap-1.5 rounded-full px-2 text-[10px] font-semibold text-destructive transition hover:bg-destructive/10 disabled:opacity-50">
+          <button type="button" disabled={isSaving || isRemoving} onClick={() => { setConfirmRemoval(true); setItemError(""); setRemovalRequestIds([]) }} className="inline-flex min-h-8 items-center gap-1.5 rounded-full px-2 text-[10px] font-semibold text-destructive transition hover:bg-destructive/10 disabled:opacity-50">
             <Trash2 aria-hidden="true" className="size-3.5" />
             Remove listing
           </button>
