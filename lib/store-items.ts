@@ -1,12 +1,29 @@
 import "server-only"
 
+import { randomUUID } from "node:crypto"
 import { and, asc, desc, eq, inArray } from "drizzle-orm"
-import { type Availability, type Item, type ItemStockBreakdown, type RentalReview } from "@/lib/abang"
+import { type Availability, type DamageReportPreview, type Item, type ItemStockBreakdown, type RentalReview } from "@/lib/abang"
 import { db } from "@/lib/db"
 import { getListingImageSrc } from "@/lib/listing-images"
-import { DATE_RANGE_COMMITMENT_STATUSES, INSPECTION_STATUSES, PHYSICALLY_OUT_STATUSES } from "@/lib/rental-lifecycle"
-import { blockingPeriodsForItem, getManilaToday, maximumConcurrentRentals } from "@/lib/rental-availability"
-import { rentalRequests, rentalReviews, storeItems, userProfiles } from "@/lib/db/schema"
+import {
+  DATE_RANGE_COMMITMENT_STATUSES,
+  HELD_UNIT_STATUSES,
+  INSPECTION_STATUSES,
+  PHYSICALLY_OUT_STATUSES,
+  UNRESOLVED_LISTING_STATUSES,
+  countHeldUnits,
+  describeListingRemovalBlock,
+} from "@/lib/rental-lifecycle"
+import {
+  RESERVATION_CONFLICT_STATUSES,
+  blockingPeriodsForItem,
+  findUnfulfillableReservations,
+  getAvailableRentableUnits,
+  getManilaToday,
+  maximumConcurrentRentals,
+} from "@/lib/rental-availability"
+import { inventoryAdjustments, rentalRequests, rentalReviews, storeItems, userProfiles } from "@/lib/db/schema"
+import { recheckInventoryConflicts } from "@/lib/inventory-conflicts"
 
 export type OwnerStoreItemChanges = Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">> & {
   imagePathname?: string
@@ -66,7 +83,7 @@ function toCatalogItem(row: CatalogRow, reviews: RentalReview[], stock: ItemStoc
 export function buildStockBreakdown(
   inventoryCount: number,
   damagedCount: number,
-  requests: Array<{ status: string; startDate: string; endDate: string }>,
+  requests: Array<{ id: string; status: string; startDate: string; endDate: string }>,
   today: string,
 ): ItemStockBreakdown {
   const rentedOut = requests.filter((request) => (PHYSICALLY_OUT_STATUSES as readonly string[]).includes(request.status)).length
@@ -76,10 +93,24 @@ export function buildStockBreakdown(
   const availableNow = Math.max(0, inventoryCount - damaged - rentedOut - inInspection)
   const upcomingCommitments = requests
     .filter((request) => (DATE_RANGE_COMMITMENT_STATUSES as readonly string[]).includes(request.status) && request.endDate >= today)
-    .map((request) => ({ startDate: request.startDate, endDate: request.endDate }))
+    .map((request) => ({ id: request.id, status: request.status, startDate: request.startDate, endDate: request.endDate }))
   const reservedUpcoming = Math.min(inventoryCount, maximumConcurrentRentals(upcomingCommitments))
+  const conflictingReservations = findUnfulfillableReservations({
+    availableUnits: availableNow,
+    reservations: upcomingCommitments,
+    today,
+  }).length
 
-  return { total: inventoryCount, availableNow, reservedUpcoming, rentedOut, overdue, inInspection, damaged }
+  return {
+    total: inventoryCount,
+    availableNow,
+    reservedUpcoming,
+    rentedOut,
+    overdue,
+    inInspection,
+    damaged,
+    conflictingReservations,
+  }
 }
 
 const catalogSelection = {
@@ -109,6 +140,7 @@ async function getStockBreakdownMap(itemIds: string[], today: string) {
       .where(inArray(storeItems.id, itemIds)),
     db
       .select({
+        id: rentalRequests.id,
         itemId: rentalRequests.itemId,
         status: rentalRequests.status,
         startDate: rentalRequests.startDate,
@@ -242,11 +274,14 @@ export type SaveStoreItemResult =
   | { ok: true }
   | { ok: false; reason: "not_owner" | "not_found" | "inactive" }
   | { ok: false; reason: "reserved_stock"; requiredUnits: number }
+  | { ok: false; reason: "damage_report_required" }
 
 export function describeSaveStoreItemFailure(result: Exclude<SaveStoreItemResult, { ok: true }>, requestedUnits?: number) {
   switch (result.reason) {
     case "reserved_stock":
       return `You can't set stock that low: damaged units plus active rentals or reservations need ${result.requiredUnits} unit${result.requiredUnits === 1 ? "" : "s"} for the same dates. Keep at least ${result.requiredUnits}, or wait for those rentals to finish first.`
+    case "damage_report_required":
+      return "Use Report damage to record newly damaged units, with a damage description and confirmation. This field only lowers the damaged count after a repair."
     case "inactive":
       return "This listing was removed from your shop and can no longer be edited."
     case "not_owner":
@@ -277,7 +312,7 @@ export async function saveOwnerStoreItemChanges(
   itemId: string,
   changes: OwnerStoreItemChanges,
 ): Promise<SaveStoreItemResult> {
-  return db.transaction(async (tx): Promise<SaveStoreItemResult> => {
+  const result = await db.transaction(async (tx): Promise<SaveStoreItemResult> => {
     const [profile] = await tx
       .select({ accountType: userProfiles.accountType, storeName: userProfiles.storeName })
       .from(userProfiles)
@@ -301,6 +336,13 @@ export async function saveOwnerStoreItemChanges(
 
     if (!ownedItem || ownedItem.storeName !== storeName) return { ok: false, reason: "not_found" }
     if (!ownedItem.isActive) return { ok: false, reason: "inactive" }
+
+    // New physical damage must go through the report-damage action so it carries a description,
+    // an audit record, and the owner's explicit confirmation. This path may only lower the
+    // damaged count when a unit is repaired and returns to rentable stock.
+    if (typeof changes.damagedCount === "number" && changes.damagedCount > ownedItem.damagedCount) {
+      return { ok: false, reason: "damage_report_required" }
+    }
 
     if (typeof changes.inventoryCount === "number" || typeof changes.damagedCount === "number") {
       const nextInventory = typeof changes.inventoryCount === "number" ? changes.inventoryCount : ownedItem.inventoryCount
@@ -340,10 +382,41 @@ export async function saveOwnerStoreItemChanges(
 
     return updatedItem ? { ok: true } : { ok: false, reason: "inactive" }
   })
+
+  if (result.ok && (typeof changes.inventoryCount === "number" || typeof changes.damagedCount === "number")) {
+    await recheckInventoryConflicts([itemId])
+  }
+  return result
 }
 
-export async function deactivateOwnerStoreItem(ownerUserId: string, storeName: string, itemId: string) {
-  return db.transaction(async (tx) => {
+export type DeactivateStoreItemResult =
+  | { ok: true }
+  | { ok: false; reason: "not_owner" | "not_found" | "inactive" }
+  | { ok: false; reason: "active_commitments"; commitmentCount: number; requestIds: string[] }
+
+export function describeDeactivateStoreItemFailure(result: Exclude<DeactivateStoreItemResult, { ok: true }>) {
+  switch (result.reason) {
+    case "active_commitments":
+      return describeListingRemovalBlock(result.commitmentCount)
+    case "inactive":
+      return "This listing is already removed or is not assigned to your store."
+    case "not_owner":
+      return "Only the owner of this shop can manage its dresses."
+    case "not_found":
+      return "This dress is not assigned to your store."
+  }
+}
+
+/**
+ * Archives a listing only when no rental transaction still depends on it. Pending, approved,
+ * active, overdue, returned, and clearance transactions block removal and are preserved.
+ */
+export async function deactivateOwnerStoreItem(
+  ownerUserId: string,
+  storeName: string,
+  itemId: string,
+): Promise<DeactivateStoreItemResult> {
+  return db.transaction(async (tx): Promise<DeactivateStoreItemResult> => {
     const [profile] = await tx
       .select({ accountType: userProfiles.accountType, storeName: userProfiles.storeName })
       .from(userProfiles)
@@ -351,8 +424,12 @@ export async function deactivateOwnerStoreItem(ownerUserId: string, storeName: s
       .for("update")
       .limit(1)
 
-    if (profile?.accountType !== "owner" || profile.storeName !== storeName) return false
+    if (profile?.accountType !== "owner" || profile.storeName !== storeName) {
+      return { ok: false, reason: "not_owner" }
+    }
 
+    // Lock the listing first: new reservations also lock this row before inserting, so a
+    // reservation and a removal cannot race into an inconsistent state.
     const [ownedItem] = await tx
       .select({ storeName: storeItems.storeName, isActive: storeItems.isActive })
       .from(storeItems)
@@ -360,7 +437,25 @@ export async function deactivateOwnerStoreItem(ownerUserId: string, storeName: s
       .for("update")
       .limit(1)
 
-    if (!ownedItem || ownedItem.storeName !== storeName || !ownedItem.isActive) return false
+    if (!ownedItem || ownedItem.storeName !== storeName) return { ok: false, reason: "not_found" }
+    if (!ownedItem.isActive) return { ok: false, reason: "inactive" }
+
+    const unresolved = await tx
+      .select({ id: rentalRequests.id })
+      .from(rentalRequests)
+      .where(and(
+        eq(rentalRequests.itemId, itemId),
+        inArray(rentalRequests.status, UNRESOLVED_LISTING_STATUSES),
+      ))
+
+    if (unresolved.length > 0) {
+      return {
+        ok: false,
+        reason: "active_commitments",
+        commitmentCount: unresolved.length,
+        requestIds: unresolved.map((request) => request.id),
+      }
+    }
 
     const [removedItem] = await tx
       .update(storeItems)
@@ -373,6 +468,306 @@ export async function deactivateOwnerStoreItem(ownerUserId: string, storeName: s
       ))
       .returning({ id: storeItems.id })
 
-    return Boolean(removedItem)
+    return removedItem ? { ok: true } : { ok: false, reason: "inactive" }
   })
+}
+
+function unitLabel(count: number) {
+  return count === 1 ? "unit" : "units"
+}
+
+function describeDamageCapacityFailure(input: {
+  itemName: string
+  availableUnits: number
+  heldUnits: number
+  damagedCount: number
+  requestedUnits: number
+}) {
+  const blockedReasons: string[] = []
+  if (input.heldUnits > 0) {
+    blockedReasons.push(
+      `${input.heldUnits} ${unitLabel(input.heldUnits)} ${input.heldUnits === 1 ? "is" : "are"} currently out with a renter or awaiting inspection`,
+    )
+  }
+  if (input.damagedCount > 0) {
+    blockedReasons.push(
+      `${input.damagedCount} ${unitLabel(input.damagedCount)} ${input.damagedCount === 1 ? "is" : "are"} already recorded as damaged`,
+    )
+  }
+  return `${input.itemName} has only ${input.availableUnits} rentable ${unitLabel(input.availableUnits)} in the shop right now, so ${input.requestedUnits} cannot be reported as newly damaged.${blockedReasons.length > 0 ? ` ${blockedReasons.join(", and ")}.` : ""}`
+}
+
+export type StoreItemDamagePreviewResult =
+  | { ok: true; preview: DamageReportPreview }
+  | { ok: false; error: string }
+
+export async function previewStoreItemDamage(
+  ownerUserId: string,
+  storeName: string,
+  itemId: string,
+  unitsInput: number,
+): Promise<StoreItemDamagePreviewResult> {
+  const [profile] = await db
+    .select({ accountType: userProfiles.accountType, storeName: userProfiles.storeName })
+    .from(userProfiles)
+    .where(eq(userProfiles.userId, ownerUserId))
+    .limit(1)
+  if (profile?.accountType !== "owner" || profile.storeName !== storeName) {
+    return { ok: false, error: "Only the owner of this shop can manage its dresses." }
+  }
+
+  const [item] = await db
+    .select({
+      id: storeItems.id,
+      name: storeItems.name,
+      storeName: storeItems.storeName,
+      isActive: storeItems.isActive,
+      inventoryCount: storeItems.inventoryCount,
+      damagedCount: storeItems.damagedCount,
+    })
+    .from(storeItems)
+    .where(and(eq(storeItems.id, itemId), eq(storeItems.ownerUserId, ownerUserId)))
+    .limit(1)
+  if (!item || item.storeName !== storeName) return { ok: false, error: "This dress is not assigned to your store." }
+  if (!item.isActive) return { ok: false, error: "This listing was removed from your shop and can no longer be edited." }
+  if (!Number.isInteger(unitsInput) || unitsInput < 1 || unitsInput > 1_000) {
+    return { ok: false, error: "Choose between 1 and 1,000 damaged units to report." }
+  }
+
+  const [heldUnits, reservations] = await Promise.all([
+    db
+      .select({ status: rentalRequests.status })
+      .from(rentalRequests)
+      .where(and(
+        eq(rentalRequests.itemId, itemId),
+        inArray(rentalRequests.status, HELD_UNIT_STATUSES),
+      )),
+    db
+      .select({
+        id: rentalRequests.id,
+        customerName: rentalRequests.customerName,
+        status: rentalRequests.status,
+        startDate: rentalRequests.startDate,
+        endDate: rentalRequests.endDate,
+      })
+      .from(rentalRequests)
+      .where(and(
+        eq(rentalRequests.itemId, itemId),
+        inArray(rentalRequests.status, RESERVATION_CONFLICT_STATUSES),
+      ))
+      .orderBy(asc(rentalRequests.startDate), asc(rentalRequests.id)),
+  ])
+
+  const availableBefore = getAvailableRentableUnits({
+    inventoryCount: item.inventoryCount,
+    damagedCount: item.damagedCount,
+    heldUnits: countHeldUnits(heldUnits),
+  })
+  if (unitsInput > availableBefore) {
+    return {
+      ok: false,
+      error: describeDamageCapacityFailure({
+        itemName: item.name,
+        availableUnits: availableBefore,
+        heldUnits: heldUnits.length,
+        damagedCount: item.damagedCount,
+        requestedUnits: unitsInput,
+      }),
+    }
+  }
+
+  const availableAfter = availableBefore - unitsInput
+  const unfulfillable = findUnfulfillableReservations({
+    availableUnits: availableAfter,
+    reservations,
+    today: getManilaToday(),
+  })
+  const reservationById = new Map(reservations.map((reservation) => [reservation.id, reservation]))
+
+  return {
+    ok: true,
+    preview: {
+      itemName: item.name,
+      inventoryCount: item.inventoryCount,
+      currentDamaged: item.damagedCount,
+      newDamaged: item.damagedCount + unitsInput,
+      availableBefore,
+      availableAfter,
+      affectedReservations: unfulfillable.map((reservation) => {
+        const source = reservationById.get(reservation.id)
+        return {
+          id: reservation.id,
+          customerName: source?.customerName ?? "Customer",
+          startDate: reservation.startDate,
+          endDate: reservation.endDate,
+          status: reservation.status,
+          requiredUnits: reservation.peakConcurrentReservations,
+        }
+      }),
+    },
+  }
+}
+
+export type StoreItemDamageReportInput = {
+  itemId: string
+  units: number
+  reason: string
+  clientRequestId?: string | null
+  confirmed?: boolean
+}
+
+export type StoreItemDamageReportResult =
+  | { ok: true; alreadyRecorded: boolean; damagedBefore: number; damagedAfter: number }
+  | { ok: false; error: string }
+
+/**
+ * Records a genuine physical-condition change: newly discovered damage. Unlike ordinary stock
+ * edits, this action is allowed to reduce rentable availability below existing commitments,
+ * because a damaged dress must not be reported as rentable. Existing reservations are preserved
+ * and the shared conflict re-check warns the owner about any resulting shortage.
+ */
+export async function reportStoreItemDamage(
+  ownerUserId: string,
+  storeName: string,
+  input: StoreItemDamageReportInput,
+): Promise<StoreItemDamageReportResult> {
+  const adjustmentId = input.clientRequestId || randomUUID()
+  const reason = typeof input.reason === "string" ? input.reason.trim() : ""
+
+  if (!input.itemId || input.itemId.length > 120) return { ok: false, error: "Choose a valid dress to update." }
+  if (input.confirmed !== true) return { ok: false, error: "Confirm the damage report before saving it." }
+  if (!Number.isInteger(input.units) || input.units < 1 || input.units > 1_000) {
+    return { ok: false, error: "Choose between 1 and 1,000 damaged units to report." }
+  }
+  if (reason.length < 2 || reason.length > 500) {
+    return { ok: false, error: "Describe the damage in 2 to 500 characters." }
+  }
+
+  const result = await db.transaction(async (tx): Promise<StoreItemDamageReportResult> => {
+    const [profile] = await tx
+      .select({ accountType: userProfiles.accountType, storeName: userProfiles.storeName })
+      .from(userProfiles)
+      .where(eq(userProfiles.userId, ownerUserId))
+      .for("update")
+      .limit(1)
+    if (profile?.accountType !== "owner" || profile.storeName !== storeName) {
+      return { ok: false, error: "Only the owner of this shop can manage its dresses." }
+    }
+
+    const [item] = await tx
+      .select({
+        id: storeItems.id,
+        name: storeItems.name,
+        ownerUserId: storeItems.ownerUserId,
+        storeName: storeItems.storeName,
+        isActive: storeItems.isActive,
+        inventoryCount: storeItems.inventoryCount,
+        damagedCount: storeItems.damagedCount,
+      })
+      .from(storeItems)
+      .where(and(eq(storeItems.id, input.itemId), eq(storeItems.ownerUserId, ownerUserId)))
+      .for("update")
+      .limit(1)
+    if (!item || item.storeName !== storeName) return { ok: false, error: "This dress is not assigned to your store." }
+    if (!item.isActive) return { ok: false, error: "This listing was removed from your shop and can no longer be edited." }
+
+    // Duplicate submissions (double-click, retry) reuse the client request ID and return the
+    // already-recorded adjustment instead of subtracting another unit.
+    const [existingAdjustment] = await tx
+      .select({
+        id: inventoryAdjustments.id,
+        itemId: inventoryAdjustments.itemId,
+        ownerUserId: inventoryAdjustments.ownerUserId,
+        kind: inventoryAdjustments.kind,
+        previousDamagedCount: inventoryAdjustments.previousDamagedCount,
+        newDamagedCount: inventoryAdjustments.newDamagedCount,
+      })
+      .from(inventoryAdjustments)
+      .where(eq(inventoryAdjustments.id, adjustmentId))
+      .limit(1)
+    if (existingAdjustment) {
+      if (
+        existingAdjustment.itemId !== item.id
+        || existingAdjustment.ownerUserId !== ownerUserId
+        || existingAdjustment.kind !== "damage_report"
+      ) {
+        return { ok: false, error: "Reload the page and submit the damage report again." }
+      }
+      return {
+        ok: true,
+        alreadyRecorded: true,
+        damagedBefore: existingAdjustment.previousDamagedCount,
+        damagedAfter: existingAdjustment.newDamagedCount,
+      }
+    }
+
+    const heldRows = await tx
+      .select({ status: rentalRequests.status })
+      .from(rentalRequests)
+      .where(and(
+        eq(rentalRequests.itemId, item.id),
+        inArray(rentalRequests.status, HELD_UNIT_STATUSES),
+      ))
+    const availableBefore = getAvailableRentableUnits({
+      inventoryCount: item.inventoryCount,
+      damagedCount: item.damagedCount,
+      heldUnits: countHeldUnits(heldRows),
+    })
+    if (input.units > availableBefore) {
+      return {
+        ok: false,
+        error: describeDamageCapacityFailure({
+          itemName: item.name,
+          availableUnits: availableBefore,
+          heldUnits: heldRows.length,
+          damagedCount: item.damagedCount,
+          requestedUnits: input.units,
+        }),
+      }
+    }
+
+    const newDamagedCount = item.damagedCount + input.units
+    if (newDamagedCount > item.inventoryCount) {
+      return { ok: false, error: `Damaged units cannot exceed the ${item.inventoryCount} total units in stock.` }
+    }
+
+    const now = new Date()
+    const [updatedItem] = await tx
+      .update(storeItems)
+      .set({ damagedCount: newDamagedCount, updatedAt: now })
+      .where(and(
+        eq(storeItems.id, item.id),
+        eq(storeItems.ownerUserId, ownerUserId),
+        eq(storeItems.storeName, storeName),
+        eq(storeItems.isActive, true),
+      ))
+      .returning({ id: storeItems.id })
+    if (!updatedItem) return { ok: false, error: "This listing was removed from your shop and can no longer be edited." }
+
+    await tx.insert(inventoryAdjustments).values({
+      id: adjustmentId,
+      itemId: item.id,
+      ownerUserId,
+      kind: "damage_report",
+      previousDamagedCount: item.damagedCount,
+      newDamagedCount,
+      previousInventoryCount: item.inventoryCount,
+      newInventoryCount: item.inventoryCount,
+      reason,
+      reportedByUserId: ownerUserId,
+      createdAt: now,
+    })
+
+    return {
+      ok: true,
+      alreadyRecorded: false,
+      damagedBefore: item.damagedCount,
+      damagedAfter: newDamagedCount,
+    }
+  })
+
+  if (result.ok && !result.alreadyRecorded) {
+    await recheckInventoryConflicts([input.itemId])
+  }
+  return result
 }

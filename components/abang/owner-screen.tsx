@@ -82,9 +82,13 @@ export function OwnerScreen({
   notifications,
   onMarkNotificationRead,
   onMarkAllNotificationsRead,
+  actionError = "",
+  onClearActionError,
 }: {
   requests: RentalRequest[]
   notifications: Notification[]
+  actionError?: string
+  onClearActionError?: () => void
   onMarkNotificationRead: (id: string) => void | Promise<void>
   onMarkAllNotificationsRead: () => void | Promise<void>
   onApprove: (id: string) => Promise<boolean>
@@ -163,6 +167,11 @@ export function OwnerScreen({
 
   function closeOnBackdrop(event: React.MouseEvent<HTMLDialogElement>) {
     if (event.target === event.currentTarget) confirmationDialogRef.current?.close()
+  }
+
+  function openConfirmation(kind: ConfirmationKind, request: RentalRequest) {
+    onClearActionError?.()
+    setConfirmation({ kind, request })
   }
 
   return (
@@ -254,9 +263,26 @@ export function OwnerScreen({
                 {req.approvedAt ? <InfoCell label="Approved" value={formatManilaDateTime(req.approvedAt)} /> : null}
                 {req.readyForPickupAt ? <InfoCell label="Ready for pickup" value={formatManilaDateTime(req.readyForPickupAt)} /> : null}
                 {req.pickedUpAt ? <InfoCell label="Actual pickup" value={formatManilaDateTime(req.pickedUpAt)} /> : null}
-                {req.returnedAt ? <InfoCell label="Actual return" value={formatManilaDateTime(req.returnedAt)} /> : null}
+                {req.returnedAt ? (
+                  <InfoCell
+                    label={req.returnedEarly ? "Actual return (early)" : "Actual return"}
+                    value={formatManilaDateTime(req.returnedAt)}
+                  />
+                ) : null}
                 {req.clearedAt ? <InfoCell label="Cleared" value={formatManilaDateTime(req.clearedAt)} /> : null}
               </dl>
+
+              {req.inventoryConflict ? (
+                <div role="alert" className="mt-4 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3">
+                  <p className="flex items-center gap-1.5 text-xs font-semibold text-amber-800">
+                    <AlertTriangle aria-hidden="true" className="size-3.5" />
+                    Inventory shortage affecting this reservation
+                  </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                    Only {req.inventoryConflict.availableUnits} rentable {req.inventoryConflict.availableUnits === 1 ? "unit is" : "units are"} free, but {req.inventoryConflict.requiredUnits} overlapping {req.inventoryConflict.requiredUnits === 1 ? "reservation needs" : "reservations need"} units for {formatDateRange(req.startDate, req.endDate)}. Existing reservations were not cancelled automatically. Resolve the shortage before pickup; you may pause new rentals in the meantime.
+                  </p>
+                </div>
+              ) : null}
 
               {req.status === "Overdue" ? (
                 <div className="mt-4 rounded-xl border border-rose-500/25 bg-rose-500/5 p-3">
@@ -371,7 +397,7 @@ export function OwnerScreen({
                 <div className="mt-4 rounded-xl bg-secondary/60 p-3">
                   <p className="text-xs font-semibold text-foreground">Reservation approved · not yet handed over</p>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    The item is reserved for these dates. Prepare it for pickup when it is ready for collection. Use Cancel Reservation if the booking cannot proceed.
+                    The item is reserved for {formatDateRange(req.startDate, req.endDate)}. Scheduled pickup: {formatManilaDate(req.startDate)} (Asia/Manila). You may prepare it early, but actual pickup can only be confirmed on or after the scheduled pickup date and before the agreed end date. Use Cancel Reservation if the booking cannot proceed.
                   </p>
                   <div className="mt-3 flex flex-col gap-2 @sm:flex-row">
                     <Button
@@ -390,7 +416,7 @@ export function OwnerScreen({
                       size="sm"
                       variant="outline"
                       className="@sm:flex-1"
-                      onClick={() => setConfirmation({ kind: "cancel", request: req })}
+                      onClick={() => openConfirmation("cancel", req)}
                       disabled={pendingActionId !== null}
                     >
                       Cancel reservation
@@ -401,8 +427,16 @@ export function OwnerScreen({
                 <div className="mt-4 rounded-xl border border-teal-500/25 bg-teal-500/5 p-3">
                   <p className="text-xs font-semibold text-foreground">Ready for pickup · waiting for collection</p>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    The renter was notified. Confirm pickup only when the renter physically receives the item; that moves the rental to Ongoing and records the actual pickup time.
+                    The renter was notified. Preparing the dress early is allowed, but confirm pickup only when the renter physically receives it on or after the scheduled pickup date. That moves the rental to Ongoing and records the actual pickup time.
                   </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                    Scheduled pickup: {formatManilaDate(req.startDate)} (Asia/Manila). Agreed rental period: {formatDateRange(req.startDate, req.endDate)}.
+                  </p>
+                  {req.pickupScheduleReason ? (
+                    <p role="alert" className="mt-2 rounded-lg border border-rose-500/25 bg-rose-500/5 px-3 py-2 text-[11px] font-medium leading-relaxed text-rose-700">
+                      {req.pickupScheduleReason}
+                    </p>
+                  ) : null}
                   {req.pickupBlockedReason ? (
                     <p role="alert" className="mt-2 rounded-lg border border-rose-500/25 bg-rose-500/5 px-3 py-2 text-[11px] font-medium leading-relaxed text-rose-700">
                       {req.pickupBlockedReason}
@@ -413,18 +447,22 @@ export function OwnerScreen({
                       type="button"
                       size="sm"
                       className="@sm:flex-1"
-                      onClick={() => setConfirmation({ kind: "pickup", request: req })}
-                      disabled={Boolean(req.pickupBlockedReason)}
-                      title={req.pickupBlockedReason ?? undefined}
+                      onClick={() => openConfirmation("pickup", req)}
+                      disabled={Boolean(req.pickupScheduleReason ?? req.pickupBlockedReason)}
+                      title={req.pickupScheduleReason ?? req.pickupBlockedReason ?? undefined}
                     >
-                      {req.pickupBlockedReason ? "Pickup blocked until a unit is free" : "Confirm item pickup"}
+                      {req.pickupScheduleReason
+                        ? "Pickup not available on this date"
+                        : req.pickupBlockedReason
+                          ? "Pickup blocked until a unit is free"
+                          : "Confirm item pickup"}
                     </Button>
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
                       className="@sm:flex-1"
-                      onClick={() => setConfirmation({ kind: "cancel", request: req })}
+                      onClick={() => openConfirmation("cancel", req)}
                     >
                       Cancel reservation
                     </Button>
@@ -443,7 +481,7 @@ export function OwnerScreen({
                     type="button"
                     size="sm"
                     className="mt-3 w-full"
-                    onClick={() => setConfirmation({ kind: "return", request: req })}
+                    onClick={() => openConfirmation("return", req)}
                   >
                     Record item return
                   </Button>
@@ -452,7 +490,7 @@ export function OwnerScreen({
                 <div className="mt-4 rounded-xl border border-sky-500/25 bg-sky-500/5 p-3">
                   <p className="text-xs font-semibold text-foreground">Returned item · inspect its condition</p>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    Returned {req.returnedAt ? formatManilaDateTime(req.returnedAt) : "just now"}. The unit stays inside the shop and unavailable until you complete the inspection and clearance.
+                    Returned {req.returnedAt ? formatManilaDateTime(req.returnedAt) : "just now"}{req.returnedEarly ? " (early)" : ""}.{req.returnedEarly ? ` The agreed rental period (${formatDateRange(req.startDate, req.endDate)}) is preserved.` : ""} The unit stays inside the shop and unavailable until you complete the inspection and clearance.
                   </p>
                   <ReturnInspectionForm
                     key={req.id}
@@ -472,7 +510,7 @@ export function OwnerScreen({
                     type="button"
                     size="sm"
                     className="mt-3 w-full"
-                    onClick={() => setConfirmation({ kind: "clearance", request: req })}
+                    onClick={() => openConfirmation("clearance", req)}
                   >
                     Confirm clearance &amp; complete rental
                   </Button>
@@ -520,7 +558,7 @@ export function OwnerScreen({
                       type="button"
                       variant="destructive"
                       className="@sm:flex-1"
-                      onClick={() => setConfirmation({ kind: "delete", request: req })}
+                      onClick={() => openConfirmation("delete", req)}
                       disabled={pendingActionId !== null}
                     >
                       <Trash2 data-icon="inline-start" aria-hidden="true" />
@@ -576,6 +614,11 @@ export function OwnerScreen({
                         : `You confirmed ${confirmation.request.itemName} is fit to rent. Completing clearance will close the rental and release the unit back to available stock.`
                       : `This removes ${confirmation.request.itemName} from your shop history only. The customer's rental record, messages, and feedback remain intact.`}
             </p>
+            {actionError ? (
+              <p role="alert" className="mt-4 rounded-xl border border-rose-500/25 bg-rose-500/5 px-3 py-2 text-xs font-medium leading-relaxed text-rose-700">
+                {actionError}
+              </p>
+            ) : null}
             {confirmation.kind === "cancel" ? (
               <label htmlFor="owner-cancel-reason" className="mt-4 block text-xs font-medium text-foreground">
                 Cancellation reason

@@ -19,7 +19,9 @@ import {
 import {
   countHeldUnits,
   describePickupInventoryBlock,
+  describePickupScheduleBlock,
   getReturnDeadline,
+  isEarlyReturn,
 } from "@/lib/rental-lifecycle"
 import { syncRentalLifecycle } from "@/lib/rental-sync"
 
@@ -81,6 +83,43 @@ export async function getRentalOverviewForUser(
         .from(storeItems)
         .where(inArray(storeItems.id, ownerItemIds))
   const ownerStockByItem = new Map(ownerStockRows.map((row) => [row.id, row]))
+
+  type OwnerItemContext = {
+    stock: (typeof ownerStockRows)[number] | undefined
+    requests: typeof rows
+    availableUnits: number
+    unfulfillable: ReturnType<typeof findUnfulfillableReservations>
+  }
+  const ownerItemRequests = new Map<string, typeof rows>()
+  for (const request of rows) {
+    if (request.ownerUserId !== userId) continue
+    const list = ownerItemRequests.get(request.itemId) ?? []
+    list.push(request)
+    ownerItemRequests.set(request.itemId, list)
+  }
+  const ownerItemContexts = new Map<string, OwnerItemContext>()
+  for (const [itemId, itemRequests] of ownerItemRequests) {
+    const stock = ownerStockByItem.get(itemId)
+    const availableUnits = stock
+      ? getAvailableRentableUnits({
+          inventoryCount: stock.inventoryCount,
+          damagedCount: stock.damagedCount,
+          heldUnits: countHeldUnits(itemRequests),
+        })
+      : 0
+    const reservations = itemRequests
+      .filter((candidate) => (RESERVATION_CONFLICT_STATUSES as readonly string[]).includes(candidate.status))
+      .map((candidate) => ({
+        id: candidate.id,
+        status: candidate.status,
+        startDate: candidate.startDate,
+        endDate: candidate.endDate,
+      }))
+    const unfulfillable = stock
+      ? findUnfulfillableReservations({ availableUnits, reservations, today })
+      : []
+    ownerItemContexts.set(itemId, { stock, requests: itemRequests, availableUnits, unfulfillable })
+  }
 
   const requestIds = rows.map((request) => request.id)
   const renterUserIds = Array.from(new Set(
@@ -219,37 +258,24 @@ export async function getRentalOverviewForUser(
         ? ratingsByRenter.get(request.renterUserId)
         : undefined
 
-      // Overdue units can block upcoming reservations for the same item when the remaining
-      // rentable units cannot cover every overlapping approved reservation. Alert the owner in the UI.
-      const ownerStock = request.ownerUserId === userId ? ownerStockByItem.get(request.itemId) : undefined
-      const itemRequests = request.ownerUserId === userId
-        ? rows.filter((candidate) => candidate.itemId === request.itemId)
-        : []
-      const availableUnits = ownerStock
-        ? getAvailableRentableUnits({
-            inventoryCount: ownerStock.inventoryCount,
-            damagedCount: ownerStock.damagedCount,
-            heldUnits: countHeldUnits(itemRequests),
-          })
-        : 0
+      // The remaining rentable units are compared with overlapping approved / ready
+      // reservations per item, so overdue units, damage, and other stock changes surface
+      // consistently on the owner's rental management screen.
+      const ownerContext = request.ownerUserId === userId ? ownerItemContexts.get(request.itemId) : undefined
+      const inventoryConflictEntry = ownerContext?.unfulfillable.find((candidate) => candidate.id === request.id)
       const conflicting = request.ownerUserId === userId && request.status === "Overdue"
-        ? findUnfulfillableReservations({
-            availableUnits,
-            reservations: itemRequests.filter(
-              (candidate) =>
-                candidate.id !== request.id
-                && (RESERVATION_CONFLICT_STATUSES as readonly string[]).includes(candidate.status),
-            ),
-            today,
-          })[0]
+        ? ownerContext?.unfulfillable[0]
         : undefined
-      const pickupBlockedReason = request.ownerUserId === userId && request.status === "Ready for Pickup" && ownerStock
+      const pickupBlockedReason = request.ownerUserId === userId && request.status === "Ready for Pickup" && ownerContext?.stock
         ? describePickupInventoryBlock({
             itemName: request.itemName,
-            inventoryCount: ownerStock.inventoryCount,
-            damagedCount: ownerStock.damagedCount,
-            otherUnits: itemRequests.filter((candidate) => candidate.id !== request.id),
+            inventoryCount: ownerContext.stock.inventoryCount,
+            damagedCount: ownerContext.stock.damagedCount,
+            otherUnits: ownerContext.requests.filter((candidate) => candidate.id !== request.id),
           })
+        : null
+      const pickupScheduleReason = request.ownerUserId === userId && request.status === "Ready for Pickup"
+        ? describePickupScheduleBlock({ startDate: request.startDate, endDate: request.endDate, today })
         : null
 
       return {
@@ -282,6 +308,11 @@ export async function getRentalOverviewForUser(
           ? `${conflicting.startDate} to ${conflicting.endDate} (${conflicting.status})`
           : null,
         pickupBlockedReason,
+        pickupScheduleReason,
+        inventoryConflict: inventoryConflictEntry && ownerContext
+          ? { requiredUnits: inventoryConflictEntry.peakConcurrentReservations, availableUnits: ownerContext.availableUnits }
+          : null,
+        returnedEarly: request.returnedAt ? isEarlyReturn(request.returnedAt, request.endDate) : false,
         history: historyByRequest.get(request.id) ?? [],
         ownerArchived: request.ownerUserId === userId && request.ownerArchivedAt !== null,
         chatArchived: request.renterUserId === userId && request.renterChatArchivedAt !== null,

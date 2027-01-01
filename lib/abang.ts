@@ -44,6 +44,37 @@ export interface ItemStockBreakdown {
   overdue: number
   inInspection: number
   damaged: number
+  /** Upcoming approved / ready reservations that the remaining rentable stock cannot cover. */
+  conflictingReservations: number
+}
+
+export interface InventoryConflictSummary {
+  requiredUnits: number
+  availableUnits: number
+}
+
+export interface DamageReportPreview {
+  itemName: string
+  inventoryCount: number
+  currentDamaged: number
+  newDamaged: number
+  availableBefore: number
+  availableAfter: number
+  affectedReservations: Array<{
+    id: string
+    customerName: string
+    startDate: string
+    endDate: string
+    status: string
+    requiredUnits: number
+  }>
+}
+
+export interface DamageReportInput {
+  units: number
+  reason: string
+  clientRequestId: string
+  confirmed: boolean
 }
 
 export type ReviewType = "item" | "renter"
@@ -134,6 +165,12 @@ export interface RentalRequest {
   scheduleConflict: string | null
   /** Set for an owner's Ready for Pickup rental when no rentable physical unit is free. */
   pickupBlockedReason: string | null
+  /** Set for an owner's Ready for Pickup rental before its scheduled start date or after its agreed end date. */
+  pickupScheduleReason: string | null
+  /** Approval/pickup reservation the remaining rentable stock cannot cover, for the owner's dashboard. */
+  inventoryConflict: InventoryConflictSummary | null
+  /** True when the item was physically returned before the agreed rental period ended. */
+  returnedEarly: boolean
   history: RentalStatusEvent[]
   ownerArchived: boolean
   chatArchived: boolean

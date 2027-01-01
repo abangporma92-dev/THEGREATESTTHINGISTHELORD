@@ -160,7 +160,7 @@ export function StatusScreen({
           {request.approvedAt ? <DetailRow label="Approved on" value={formatManilaDateTime(request.approvedAt)} /> : null}
           {request.readyForPickupAt ? <DetailRow label="Ready for pickup" value={formatManilaDateTime(request.readyForPickupAt)} /> : null}
           {request.pickedUpAt ? <DetailRow label="Actual pickup date" value={formatManilaDateTime(request.pickedUpAt)} /> : null}
-          {request.returnedAt ? <DetailRow label="Actual return date" value={formatManilaDateTime(request.returnedAt)} /> : null}
+          {request.returnedAt ? <DetailRow label={request.returnedEarly ? "Actual return date (early)" : "Actual return date"} value={formatManilaDateTime(request.returnedAt)} /> : null}
           {request.clearedAt ? <DetailRow label="Clearance confirmed" value={formatManilaDateTime(request.clearedAt)} /> : null}
           {request.completedAt ? <DetailRow label="Completed on" value={formatManilaDateTime(request.completedAt)} /> : null}
         </dl>
@@ -233,7 +233,7 @@ export function StatusScreen({
         <section className="mt-4 rounded-xl border border-sky-500/20 bg-sky-500/5 px-4 py-3">
           <h2 className="text-sm font-semibold text-foreground">Return recorded · awaiting inspection</h2>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            The shop recorded the item as returned {request.returnedAt ? formatManilaDateTime(request.returnedAt) : ""}. They will inspect its condition before clearing the rental.
+            The shop recorded the item as returned {request.returnedAt ? formatManilaDateTime(request.returnedAt) : ""}.{request.returnedEarly ? ` It came back early; the agreed rental period (${formatManilaDate(request.startDate)}–${formatManilaDate(request.endDate)}) is preserved in this transaction.` : ""} They will inspect its condition before clearing the rental.
           </p>
         </section>
       ) : null}
