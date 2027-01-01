@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import {
   findUnfulfillableReservations,
+  findUnfulfillableReservationsForInventory,
   getAvailableRentableUnits,
   maximumConcurrentRentals,
   requiredUnitsForBooking,
@@ -130,6 +131,111 @@ test("overdue unit plus approved reservations still requires one more unit for e
     { startDate: "2026-12-31", endDate: "2027-01-02" },
     { startDate: "2027-01-01", endDate: "2027-01-03" },
   ]), 2)
+})
+
+test("ongoing rental that ends before a later reservation does not create a false shortage", () => {
+  // March 1, 2027: one gown is ongoing March 1–5; a reservation is scheduled March 20–25.
+  const result = findUnfulfillableReservationsForInventory({
+    inventoryCount: 1,
+    damagedCount: 0,
+    heldCommitments: [{ status: "Ongoing", startDate: "2027-03-01", endDate: "2027-03-05" }],
+    reservations: [reservation("later", "2027-03-20", "2027-03-25")],
+    today: "2027-03-01",
+  })
+
+  assert.deepEqual(result, [])
+})
+
+test("ongoing rental still counts against reservations whose dates overlap it", () => {
+  const result = findUnfulfillableReservationsForInventory({
+    inventoryCount: 1,
+    damagedCount: 0,
+    heldCommitments: [{ status: "Ongoing", startDate: "2027-03-01", endDate: "2027-03-05" }],
+    reservations: [reservation("overlap", "2027-03-04", "2027-03-08")],
+    today: "2027-03-01",
+  })
+
+  assert.deepEqual(
+    result.map((item) => ({
+      id: item.id,
+      peakConcurrentReservations: item.peakConcurrentReservations,
+      availableUnits: item.availableUnits,
+    })),
+    [{ id: "overlap", peakConcurrentReservations: 1, availableUnits: 0 }],
+  )
+})
+
+test("overdue rentals with unknown return dates remain protected for future reservations", () => {
+  const result = findUnfulfillableReservationsForInventory({
+    inventoryCount: 1,
+    damagedCount: 0,
+    heldCommitments: [{ status: "Overdue", startDate: "2027-02-25", endDate: "2027-03-01" }],
+    reservations: [reservation("future", "2027-03-20", "2027-03-25")],
+    today: "2027-03-01",
+  })
+
+  assert.deepEqual(
+    result.map((item) => ({ id: item.id, availableUnits: item.availableUnits })),
+    [{ id: "future", availableUnits: 0 }],
+  )
+})
+
+test("damaged and uncleared inventory keep protecting the dates they cover", () => {
+  const result = findUnfulfillableReservationsForInventory({
+    inventoryCount: 2,
+    damagedCount: 1,
+    heldCommitments: [{ status: "Clearance", startDate: "2027-02-25", endDate: "2027-03-02" }],
+    reservations: [reservation("early", "2027-03-01", "2027-03-03")],
+    today: "2027-03-01",
+  })
+
+  assert.deepEqual(
+    result.map((item) => ({ id: item.id, availableUnits: item.availableUnits })),
+    [{ id: "early", availableUnits: 0 }],
+  )
+})
+
+test("availability is evaluated per day instead of comparing overall peak demand with the lowest day", () => {
+  // March 4–5: one unit is out, but only one reservation needs it. March 6–8: both units are
+  // free and both reservations can be served. The peak (2) exceeds the minimum availability (1)
+  // only on different dates, so neither reservation should be flagged.
+  const result = findUnfulfillableReservationsForInventory({
+    inventoryCount: 2,
+    damagedCount: 0,
+    heldCommitments: [{ status: "Ongoing", startDate: "2027-03-01", endDate: "2027-03-05" }],
+    reservations: [
+      reservation("span", "2027-03-04", "2027-03-08"),
+      reservation("late", "2027-03-06", "2027-03-08"),
+    ],
+    today: "2027-03-01",
+  })
+
+  assert.deepEqual(result, [])
+})
+
+test("genuinely overlapping reservations over damaged stock still produce warnings", () => {
+  const result = findUnfulfillableReservationsForInventory({
+    inventoryCount: 2,
+    damagedCount: 1,
+    heldCommitments: [],
+    reservations: [
+      reservation("first", "2027-03-20", "2027-03-25"),
+      reservation("second", "2027-03-23", "2027-03-27"),
+    ],
+    today: "2027-03-01",
+  })
+
+  assert.deepEqual(
+    result.map((item) => ({
+      id: item.id,
+      peakConcurrentReservations: item.peakConcurrentReservations,
+      availableUnits: item.availableUnits,
+    })),
+    [
+      { id: "first", peakConcurrentReservations: 2, availableUnits: 1 },
+      { id: "second", peakConcurrentReservations: 2, availableUnits: 1 },
+    ],
+  )
 })
 
 test("pickup guard stays closed for a second overlapping reservation while an overdue unit is held", () => {

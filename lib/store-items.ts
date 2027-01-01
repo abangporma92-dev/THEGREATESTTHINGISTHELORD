@@ -17,7 +17,7 @@ import {
 import {
   RESERVATION_CONFLICT_STATUSES,
   blockingPeriodsForItem,
-  findUnfulfillableReservations,
+  findUnfulfillableReservationsForInventory,
   getAvailableRentableUnits,
   getManilaToday,
   maximumConcurrentRentals,
@@ -95,8 +95,13 @@ export function buildStockBreakdown(
     .filter((request) => (DATE_RANGE_COMMITMENT_STATUSES as readonly string[]).includes(request.status) && request.endDate >= today)
     .map((request) => ({ id: request.id, status: request.status, startDate: request.startDate, endDate: request.endDate }))
   const reservedUpcoming = Math.min(inventoryCount, maximumConcurrentRentals(upcomingCommitments))
-  const conflictingReservations = findUnfulfillableReservations({
-    availableUnits: availableNow,
+  const heldCommitments = requests
+    .filter((request) => (HELD_UNIT_STATUSES as readonly string[]).includes(request.status))
+    .map((request) => ({ status: request.status, startDate: request.startDate, endDate: request.endDate }))
+  const conflictingReservations = findUnfulfillableReservationsForInventory({
+    inventoryCount,
+    damagedCount,
+    heldCommitments,
     reservations: upcomingCommitments,
     today,
   }).length
@@ -344,34 +349,44 @@ export async function saveOwnerStoreItemChanges(
       return { ok: false, reason: "damage_report_required" }
     }
 
+    const nextInventory = typeof changes.inventoryCount === "number" ? changes.inventoryCount : ownedItem.inventoryCount
+    const nextDamaged = typeof changes.damagedCount === "number" ? changes.damagedCount : ownedItem.damagedCount
+    const isRepair = typeof changes.damagedCount === "number" && nextDamaged < ownedItem.damagedCount
+    const reducesInventory = nextInventory < ownedItem.inventoryCount
+
     if (typeof changes.inventoryCount === "number" || typeof changes.damagedCount === "number") {
-      const nextInventory = typeof changes.inventoryCount === "number" ? changes.inventoryCount : ownedItem.inventoryCount
-      const nextDamaged = typeof changes.damagedCount === "number" ? changes.damagedCount : ownedItem.damagedCount
       if (nextDamaged > nextInventory) {
         return { ok: false, reason: "reserved_stock", requiredUnits: nextDamaged }
       }
 
-      const today = getManilaToday()
-      const commitments = await tx
-        .select({
-          status: rentalRequests.status,
-          startDate: rentalRequests.startDate,
-          endDate: rentalRequests.endDate,
-        })
-        .from(rentalRequests)
-        .where(and(
-          eq(rentalRequests.itemId, itemId),
-          inArray(rentalRequests.status, ACTIVE_STOCK_STATUSES),
-        ))
-      const activePeriods = blockingPeriodsForItem(commitments, today, today)
-        .filter((period) => period.endDate >= today)
-      const requiredUnits = nextDamaged + maximumConcurrentRentals(activePeriods)
-      if (requiredUnits > nextInventory) return { ok: false, reason: "reserved_stock", requiredUnits }
+      // Ordinary stock reductions still have to cover damaged units plus active commitments.
+      // A pure repair (lowering only the damaged count) returns a unit to rentable stock, so it
+      // is accepted even while a shortage remains; existing reservations stay intact and the
+      // conflict re-check recalculates the warning with the repaired availability.
+      if (!isRepair || reducesInventory) {
+        const today = getManilaToday()
+        const commitments = await tx
+          .select({
+            status: rentalRequests.status,
+            startDate: rentalRequests.startDate,
+            endDate: rentalRequests.endDate,
+          })
+          .from(rentalRequests)
+          .where(and(
+            eq(rentalRequests.itemId, itemId),
+            inArray(rentalRequests.status, ACTIVE_STOCK_STATUSES),
+          ))
+        const activePeriods = blockingPeriodsForItem(commitments, today, today)
+          .filter((period) => period.endDate >= today)
+        const requiredUnits = nextDamaged + maximumConcurrentRentals(activePeriods)
+        if (requiredUnits > nextInventory) return { ok: false, reason: "reserved_stock", requiredUnits }
+      }
     }
 
+    const now = new Date()
     const [updatedItem] = await tx
       .update(storeItems)
-      .set({ ...changes, updatedAt: new Date() })
+      .set({ ...changes, updatedAt: now })
       .where(and(
         eq(storeItems.id, itemId),
         eq(storeItems.ownerUserId, ownerUserId),
@@ -380,7 +395,26 @@ export async function saveOwnerStoreItemChanges(
       ))
       .returning({ id: storeItems.id })
 
-    return updatedItem ? { ok: true } : { ok: false, reason: "inactive" }
+    if (!updatedItem) return { ok: false, reason: "inactive" }
+
+    if (isRepair) {
+      const repairedUnits = ownedItem.damagedCount - nextDamaged
+      await tx.insert(inventoryAdjustments).values({
+        id: randomUUID(),
+        itemId,
+        ownerUserId,
+        kind: "repair",
+        previousDamagedCount: ownedItem.damagedCount,
+        newDamagedCount: nextDamaged,
+        previousInventoryCount: ownedItem.inventoryCount,
+        newInventoryCount: nextInventory,
+        reason: `Repaired ${repairedUnits} damaged ${unitLabel(repairedUnits)} and returned ${repairedUnits === 1 ? "it" : "them"} to rentable stock.`,
+        reportedByUserId: ownerUserId,
+        createdAt: now,
+      })
+    }
+
+    return { ok: true }
   })
 
   if (result.ok && (typeof changes.inventoryCount === "number" || typeof changes.damagedCount === "number")) {
@@ -536,7 +570,11 @@ export async function previewStoreItemDamage(
 
   const [heldUnits, reservations] = await Promise.all([
     db
-      .select({ status: rentalRequests.status })
+      .select({
+        status: rentalRequests.status,
+        startDate: rentalRequests.startDate,
+        endDate: rentalRequests.endDate,
+      })
       .from(rentalRequests)
       .where(and(
         eq(rentalRequests.itemId, itemId),
@@ -577,8 +615,14 @@ export async function previewStoreItemDamage(
   }
 
   const availableAfter = availableBefore - unitsInput
-  const unfulfillable = findUnfulfillableReservations({
-    availableUnits: availableAfter,
+  const unfulfillable = findUnfulfillableReservationsForInventory({
+    inventoryCount: item.inventoryCount,
+    damagedCount: item.damagedCount + unitsInput,
+    heldCommitments: heldUnits.map((unit) => ({
+      status: unit.status,
+      startDate: unit.startDate,
+      endDate: unit.endDate,
+    })),
     reservations,
     today: getManilaToday(),
   })

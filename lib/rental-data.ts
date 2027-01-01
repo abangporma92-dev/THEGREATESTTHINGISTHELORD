@@ -13,11 +13,10 @@ import {
 import type { RentalMessage, RentalOverview, RentalStatus, RentalStatusEvent, ShopRatingSummary } from "@/lib/abang"
 import {
   RESERVATION_CONFLICT_STATUSES,
-  findUnfulfillableReservations,
-  getAvailableRentableUnits,
+  findUnfulfillableReservationsForInventory,
 } from "@/lib/rental-availability"
 import {
-  countHeldUnits,
+  HELD_UNIT_STATUSES,
   describePickupInventoryBlock,
   describePickupScheduleBlock,
   getReturnDeadline,
@@ -87,8 +86,7 @@ export async function getRentalOverviewForUser(
   type OwnerItemContext = {
     stock: (typeof ownerStockRows)[number] | undefined
     requests: typeof rows
-    availableUnits: number
-    unfulfillable: ReturnType<typeof findUnfulfillableReservations>
+    unfulfillable: ReturnType<typeof findUnfulfillableReservationsForInventory>
   }
   const ownerItemRequests = new Map<string, typeof rows>()
   for (const request of rows) {
@@ -100,13 +98,13 @@ export async function getRentalOverviewForUser(
   const ownerItemContexts = new Map<string, OwnerItemContext>()
   for (const [itemId, itemRequests] of ownerItemRequests) {
     const stock = ownerStockByItem.get(itemId)
-    const availableUnits = stock
-      ? getAvailableRentableUnits({
-          inventoryCount: stock.inventoryCount,
-          damagedCount: stock.damagedCount,
-          heldUnits: countHeldUnits(itemRequests),
-        })
-      : 0
+    const heldCommitments = itemRequests
+      .filter((candidate) => (HELD_UNIT_STATUSES as readonly string[]).includes(candidate.status))
+      .map((candidate) => ({
+        status: candidate.status,
+        startDate: candidate.startDate,
+        endDate: candidate.endDate,
+      }))
     const reservations = itemRequests
       .filter((candidate) => (RESERVATION_CONFLICT_STATUSES as readonly string[]).includes(candidate.status))
       .map((candidate) => ({
@@ -116,9 +114,15 @@ export async function getRentalOverviewForUser(
         endDate: candidate.endDate,
       }))
     const unfulfillable = stock
-      ? findUnfulfillableReservations({ availableUnits, reservations, today })
+      ? findUnfulfillableReservationsForInventory({
+          inventoryCount: stock.inventoryCount,
+          damagedCount: stock.damagedCount,
+          heldCommitments,
+          reservations,
+          today,
+        })
       : []
-    ownerItemContexts.set(itemId, { stock, requests: itemRequests, availableUnits, unfulfillable })
+    ownerItemContexts.set(itemId, { stock, requests: itemRequests, unfulfillable })
   }
 
   const requestIds = rows.map((request) => request.id)
@@ -310,7 +314,7 @@ export async function getRentalOverviewForUser(
         pickupBlockedReason,
         pickupScheduleReason,
         inventoryConflict: inventoryConflictEntry && ownerContext
-          ? { requiredUnits: inventoryConflictEntry.peakConcurrentReservations, availableUnits: ownerContext.availableUnits }
+          ? { requiredUnits: inventoryConflictEntry.peakConcurrentReservations, availableUnits: inventoryConflictEntry.availableUnits }
           : null,
         returnedEarly: request.returnedAt ? isEarlyReturn(request.returnedAt, request.endDate) : false,
         history: historyByRequest.get(request.id) ?? [],

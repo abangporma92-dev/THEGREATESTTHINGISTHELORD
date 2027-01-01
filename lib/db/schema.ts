@@ -212,7 +212,7 @@ export const inventoryConflicts = pgTable("inventory_conflicts", {
   check("inventory_conflicts_units_check", sql`${table.requiredUnits} >= 0 AND ${table.availableUnits} >= 0`),
 ])
 
-export const INVENTORY_ADJUSTMENT_KINDS = ["damage_report", "clearance_damage"] as const
+export const INVENTORY_ADJUSTMENT_KINDS = ["damage_report", "clearance_damage", "repair"] as const
 
 export const inventoryAdjustments = pgTable("inventory_adjustments", {
   id: text("id").primaryKey(),
@@ -229,5 +229,16 @@ export const inventoryAdjustments = pgTable("inventory_adjustments", {
 }, (table) => [
   index("inventory_adjustments_item_id_created_at_idx").on(table.itemId, table.createdAt),
   index("inventory_adjustments_owner_user_id_created_at_idx").on(table.ownerUserId, table.createdAt),
-  check("inventory_adjustments_kind_check", sql`${table.kind} IN ('damage_report', 'clearance_damage')`),
+  check("inventory_adjustments_kind_check", sql`${table.kind} IN ('damage_report', 'clearance_damage', 'repair')`),
+  check(
+    "inventory_adjustments_counts_check",
+    sql`${table.previousDamagedCount} >= 0
+      AND ${table.previousInventoryCount} >= 0
+      AND ${table.newDamagedCount} >= 0
+      AND ${table.newInventoryCount} >= 0
+      AND (
+        (${table.kind} = 'repair' AND ${table.newDamagedCount} <= ${table.previousDamagedCount} AND ${table.newInventoryCount} <= ${table.previousInventoryCount})
+        OR (${table.kind} <> 'repair' AND ${table.newDamagedCount} >= ${table.previousDamagedCount} AND ${table.newInventoryCount} = ${table.previousInventoryCount})
+      )`,
+  ),
 ])

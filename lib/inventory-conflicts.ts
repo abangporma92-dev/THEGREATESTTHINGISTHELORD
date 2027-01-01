@@ -4,11 +4,10 @@ import { db } from "@/lib/db"
 import { inventoryConflicts, notifications, rentalRequests, storeItems } from "@/lib/db/schema"
 import {
   RESERVATION_CONFLICT_STATUSES,
-  findUnfulfillableReservations,
-  getAvailableRentableUnits,
+  findUnfulfillableReservationsForInventory,
   getManilaToday,
 } from "@/lib/rental-availability"
-import { HELD_UNIT_STATUSES, countHeldUnits } from "@/lib/rental-lifecycle"
+import { HELD_UNIT_STATUSES } from "@/lib/rental-lifecycle"
 
 const TRACKED_ITEM_STATUSES = [
   ...HELD_UNIT_STATUSES,
@@ -131,11 +130,13 @@ export async function recheckInventoryConflicts(itemIds: string[], options: { to
 
     for (const item of items) {
       const itemRequests = requestsByItem.get(item.id) ?? []
-      const availableUnits = getAvailableRentableUnits({
-        inventoryCount: item.inventoryCount,
-        damagedCount: item.damagedCount,
-        heldUnits: countHeldUnits(itemRequests),
-      })
+      const heldCommitments = itemRequests
+        .filter((request) => (HELD_UNIT_STATUSES as readonly string[]).includes(request.status))
+        .map((request) => ({
+          status: request.status,
+          startDate: request.startDate,
+          endDate: request.endDate,
+        }))
       const reservations = itemRequests
         .filter((request) => (RESERVATION_CONFLICT_STATUSES as readonly string[]).includes(request.status))
         .map((request) => ({
@@ -144,7 +145,13 @@ export async function recheckInventoryConflicts(itemIds: string[], options: { to
           startDate: request.startDate,
           endDate: request.endDate,
         }))
-      const unfulfillable = findUnfulfillableReservations({ availableUnits, reservations, today })
+      const unfulfillable = findUnfulfillableReservationsForInventory({
+        inventoryCount: item.inventoryCount,
+        damagedCount: item.damagedCount,
+        heldCommitments,
+        reservations,
+        today,
+      })
       const unfulfillableIds = new Set(unfulfillable.map((reservation) => reservation.id))
       const itemConflicts = conflictsByItem.get(item.id) ?? []
       const activeConflicts = itemConflicts.filter((conflict) => conflict.status === "active")
@@ -179,14 +186,39 @@ export async function recheckInventoryConflicts(itemIds: string[], options: { to
       for (const reservation of unfulfillable) {
         const existing = activeByReservation.get(reservation.id)
         if (existing) {
+          const shortageChanged = existing.requiredUnits !== reservation.peakConcurrentReservations
+            || existing.availableUnits !== reservation.availableUnits
           await tx
             .update(inventoryConflicts)
             .set({
               requiredUnits: reservation.peakConcurrentReservations,
-              availableUnits,
+              availableUnits: reservation.availableUnits,
               lastDetectedAt: now,
             })
             .where(eq(inventoryConflicts.id, existing.id))
+          if (shortageChanged && existing.notificationId) {
+            const isOverdueNotification = overdueRequest
+              ? existing.notificationId === `overdue-conflict:${overdueRequest.id}:${reservation.id}`
+              : false
+            await tx
+              .update(notifications)
+              .set({
+                message: buildConflictMessage({
+                  itemName: item.name,
+                  availableUnits: reservation.availableUnits,
+                  requiredUnits: reservation.peakConcurrentReservations,
+                  reservationStart: reservation.startDate,
+                  reservationEnd: reservation.endDate,
+                  overdue: isOverdueNotification && overdueRequest
+                    ? { customerName: overdueRequest.customerName, endDate: overdueRequest.endDate }
+                    : undefined,
+                }),
+              })
+              .where(and(
+                eq(notifications.id, existing.notificationId),
+                eq(notifications.userId, item.ownerUserId),
+              ))
+          }
           continue
         }
 
@@ -208,7 +240,7 @@ export async function recheckInventoryConflicts(itemIds: string[], options: { to
               : "Inventory shortage affecting an upcoming reservation",
             message: buildConflictMessage({
               itemName: item.name,
-              availableUnits,
+              availableUnits: reservation.availableUnits,
               requiredUnits: reservation.peakConcurrentReservations,
               reservationStart: reservation.startDate,
               reservationEnd: reservation.endDate,
@@ -229,7 +261,7 @@ export async function recheckInventoryConflicts(itemIds: string[], options: { to
             reservationId: reservation.id,
             status: "active",
             requiredUnits: reservation.peakConcurrentReservations,
-            availableUnits,
+            availableUnits: reservation.availableUnits,
             notificationId,
             firstDetectedAt: now,
             lastDetectedAt: now,

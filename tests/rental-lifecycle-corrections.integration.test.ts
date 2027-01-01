@@ -720,6 +720,215 @@ test("resolved conflicts disappear from active warnings and a recurring incident
 })
 
 // ---------------------------------------------------------------------------
+// Regression — date-aware inventory conflict availability
+// ---------------------------------------------------------------------------
+
+test("ongoing rental that ends before a later reservation does not raise a false shortage warning", async (t) => {
+  const scenario = await seedScenario({
+    inventoryCount: 1,
+    requests: [
+      { status: "Ongoing", startOffset: 0, endOffset: 4, pickedUpAt: new Date() },
+      { status: "Approved", startOffset: 19, endOffset: 24 },
+    ],
+  })
+  t.after(() => cleanup(scenario.runId))
+
+  const result = await recheckInventoryConflicts([scenario.itemId], { today })
+  assert.deepEqual(result, { created: 0, resolved: 0 })
+
+  const conflicts = await db
+    .select()
+    .from(inventoryConflicts)
+    .where(eq(inventoryConflicts.itemId, scenario.itemId))
+  assert.equal(conflicts.length, 0)
+  assert.equal((await ownerConflictNotifications(scenario.ownerUserId)).length, 0)
+
+  const overview = await getRentalOverviewForUser(scenario.ownerUserId, { createDueNotifications: false })
+  const reservation = overview.requests.find((request) => request.id === scenario.requestIds[1])
+  assert.equal(reservation?.inventoryConflict, null)
+  assert.equal(reservation?.scheduleConflict, null)
+
+  const ongoing = await loadRequest(scenario.requestIds[0])
+  assert.equal(ongoing.status, "Ongoing")
+})
+
+test("ongoing rental overlapping a reservation still warns and protects the pickup guard", async (t) => {
+  const scenario = await seedScenario({
+    inventoryCount: 1,
+    requests: [
+      { status: "Ongoing", startOffset: 0, endOffset: 4, pickedUpAt: new Date() },
+      { status: "Approved", startOffset: 2, endOffset: 6 },
+    ],
+  })
+  t.after(() => cleanup(scenario.runId))
+
+  const result = await recheckInventoryConflicts([scenario.itemId], { today })
+  assert.deepEqual(result, { created: 1, resolved: 0 })
+
+  const conflicts = await db
+    .select()
+    .from(inventoryConflicts)
+    .where(and(eq(inventoryConflicts.itemId, scenario.itemId), eq(inventoryConflicts.status, "active")))
+  assert.equal(conflicts.length, 1)
+  assert.equal(conflicts[0].reservationId, scenario.requestIds[1])
+  assert.equal(conflicts[0].requiredUnits, 1)
+  assert.equal(conflicts[0].availableUnits, 0)
+
+  const overview = await getRentalOverviewForUser(scenario.ownerUserId, { createDueNotifications: false })
+  const reservation = overview.requests.find((request) => request.id === scenario.requestIds[1])
+  assert.deepEqual(reservation?.inventoryConflict, { requiredUnits: 1, availableUnits: 0 })
+})
+
+// ---------------------------------------------------------------------------
+// Regression — partial repair of damaged stock
+// ---------------------------------------------------------------------------
+
+test("partial repair is accepted, updates the shortage warning, and records repair history", async (t) => {
+  const scenario = await seedScenario({
+    inventoryCount: 2,
+    damagedCount: 2,
+    requests: overlappingApprovedReservations(),
+  })
+  t.after(() => cleanup(scenario.runId))
+
+  const initial = await recheckInventoryConflicts([scenario.itemId], { today })
+  assert.deepEqual(initial, { created: 2, resolved: 0 })
+  const initialConflicts = await db
+    .select()
+    .from(inventoryConflicts)
+    .where(and(eq(inventoryConflicts.itemId, scenario.itemId), eq(inventoryConflicts.status, "active")))
+  assert.equal(initialConflicts.length, 2)
+  for (const conflict of initialConflicts) {
+    assert.equal(conflict.requiredUnits, 2)
+    assert.equal(conflict.availableUnits, 0)
+  }
+  assert.equal(await availableUnitsFor(scenario.itemId), 0)
+
+  // Ordinary stock reductions remain blocked, including when submitted together with a repair.
+  const blockedReduction = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
+    inventoryCount: 1,
+  })
+  assert.equal(blockedReduction.ok, false)
+  if (!blockedReduction.ok && blockedReduction.reason === "reserved_stock") {
+    assert.equal(blockedReduction.requiredUnits, 2)
+  } else {
+    assert.fail("stock reduction below damaged stock should be rejected")
+  }
+  const blockedCombined = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
+    inventoryCount: 1,
+    damagedCount: 1,
+  })
+  assert.equal(blockedCombined.ok, false)
+  if (!blockedCombined.ok && blockedCombined.reason === "reserved_stock") {
+    assert.equal(blockedCombined.requiredUnits, 3)
+  } else {
+    assert.fail("stock reduction combined with a repair should still be rejected")
+  }
+  const unchanged = await loadItem(scenario.itemId)
+  assert.equal(unchanged.inventoryCount, 2)
+  assert.equal(unchanged.damagedCount, 2)
+
+  const firstRepair = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
+    damagedCount: 1,
+  })
+  assert.deepEqual(firstRepair, { ok: true })
+
+  const afterFirst = await loadItem(scenario.itemId)
+  assert.equal(afterFirst.inventoryCount, 2)
+  assert.equal(afterFirst.damagedCount, 1)
+  assert.equal(await availableUnitsFor(scenario.itemId), 1)
+
+  const requestsAfterFirst = await db
+    .select({ id: rentalRequests.id, status: rentalRequests.status })
+    .from(rentalRequests)
+    .where(like(rentalRequests.id, `${scenario.runId}%`))
+  assert.deepEqual(
+    requestsAfterFirst.sort((a, b) => a.id.localeCompare(b.id)),
+    scenario.requestIds.map((id) => ({ id, status: "Approved" })).sort((a, b) => a.id.localeCompare(b.id)),
+  )
+
+  const activeAfterFirst = await db
+    .select()
+    .from(inventoryConflicts)
+    .where(and(eq(inventoryConflicts.itemId, scenario.itemId), eq(inventoryConflicts.status, "active")))
+  assert.equal(activeAfterFirst.length, 2)
+  for (const conflict of activeAfterFirst) {
+    assert.equal(conflict.requiredUnits, 2)
+    assert.equal(conflict.availableUnits, 1)
+  }
+
+  const notices = await ownerConflictNotifications(scenario.ownerUserId)
+  assert.equal(notices.length, 2)
+  for (const notice of notices) {
+    assert.match(notice.message, /Only 1 rentable unit is free/)
+    assert.match(notice.message, /2 overlapping reservations/)
+  }
+
+  const overviewAfterFirst = await getRentalOverviewForUser(scenario.ownerUserId, { createDueNotifications: false })
+  for (const requestId of scenario.requestIds) {
+    const view = overviewAfterFirst.requests.find((request) => request.id === requestId)
+    assert.deepEqual(view?.inventoryConflict, { requiredUnits: 2, availableUnits: 1 })
+  }
+
+  const adjustmentsAfterFirst = await db
+    .select()
+    .from(inventoryAdjustments)
+    .where(eq(inventoryAdjustments.itemId, scenario.itemId))
+  assert.equal(adjustmentsAfterFirst.length, 1)
+  assert.equal(adjustmentsAfterFirst[0].kind, "repair")
+  assert.equal(adjustmentsAfterFirst[0].previousDamagedCount, 2)
+  assert.equal(adjustmentsAfterFirst[0].newDamagedCount, 1)
+  assert.equal(adjustmentsAfterFirst[0].previousInventoryCount, 2)
+  assert.equal(adjustmentsAfterFirst[0].newInventoryCount, 2)
+  assert.equal(adjustmentsAfterFirst[0].reportedByUserId, scenario.ownerUserId)
+  assert.ok(adjustmentsAfterFirst[0].reason.trim().length >= 2)
+
+  // New damage still has to go through the damage report confirmation flow.
+  const damageIncrease = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
+    damagedCount: 2,
+  })
+  assert.equal(damageIncrease.ok, false)
+  if (!damageIncrease.ok) assert.equal(damageIncrease.reason, "damage_report_required")
+
+  const secondRepair = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
+    damagedCount: 0,
+  })
+  assert.deepEqual(secondRepair, { ok: true })
+
+  const afterSecond = await loadItem(scenario.itemId)
+  assert.equal(afterSecond.inventoryCount, 2)
+  assert.equal(afterSecond.damagedCount, 0)
+  assert.equal(await availableUnitsFor(scenario.itemId), 2)
+
+  const activeAfterSecond = await db
+    .select()
+    .from(inventoryConflicts)
+    .where(and(eq(inventoryConflicts.itemId, scenario.itemId), eq(inventoryConflicts.status, "active")))
+  assert.equal(activeAfterSecond.length, 0)
+  const resolvedAfterSecond = await db
+    .select()
+    .from(inventoryConflicts)
+    .where(and(eq(inventoryConflicts.itemId, scenario.itemId), eq(inventoryConflicts.status, "resolved")))
+  assert.equal(resolvedAfterSecond.length, 2)
+
+  const overviewAfterSecond = await getRentalOverviewForUser(scenario.ownerUserId, { createDueNotifications: false })
+  for (const requestId of scenario.requestIds) {
+    assert.equal(overviewAfterSecond.requests.find((request) => request.id === requestId)?.inventoryConflict, null)
+  }
+  const noticesAfterSecond = await ownerConflictNotifications(scenario.ownerUserId)
+  assert.equal(noticesAfterSecond.length, 2)
+  assert.ok(noticesAfterSecond.every((notice) => notice.read))
+
+  const adjustmentsAfterSecond = await db
+    .select()
+    .from(inventoryAdjustments)
+    .where(eq(inventoryAdjustments.itemId, scenario.itemId))
+  assert.equal(adjustmentsAfterSecond.length, 2)
+  assert.ok(adjustmentsAfterSecond.every((adjustment) => adjustment.kind === "repair"))
+  assert.ok(adjustmentsAfterSecond.some((adjustment) => adjustment.previousDamagedCount === 1 && adjustment.newDamagedCount === 0))
+})
+
+// ---------------------------------------------------------------------------
 // Authorization and failure atomicity
 // ---------------------------------------------------------------------------
 

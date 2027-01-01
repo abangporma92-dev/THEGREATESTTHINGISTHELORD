@@ -56,7 +56,7 @@ export function maximumConcurrentRentals(periods: RentalPeriod[]) {
  * block through today because the unit is still inside the shop and not yet cleared.
  */
 export function blockingPeriodsForItem(
-  commitments: ItemCommitment[],
+  commitments: ReadonlyArray<ItemCommitment>,
   requestedEndDate: string,
   today: string,
 ): RentalPeriod[] {
@@ -100,6 +100,8 @@ export type ReservationCommitment = RentalPeriod & {
 export type UnfulfillableReservation = ReservationCommitment & {
   /** Most reservations that need a unit on any single day of this reservation's own period. */
   peakConcurrentReservations: number
+  /** Fewest rentable units free on any day of this reservation's own period. */
+  availableUnits: number
 }
 
 export function getAvailableRentableUnits(input: {
@@ -121,6 +123,36 @@ function peakConcurrencyWithin(reservation: RentalPeriod, reservations: Reservat
   return maximumConcurrentRentals(clipped)
 }
 
+function sortUnfulfillableReservations(reservations: UnfulfillableReservation[]) {
+  return reservations.sort(
+    (a, b) =>
+      a.startDate.localeCompare(b.startDate)
+      || a.endDate.localeCompare(b.endDate)
+      || a.id.localeCompare(b.id),
+  )
+}
+
+function upcomingReservations(
+  reservations: ReadonlyArray<ReservationCommitment>,
+  today: string,
+) {
+  return reservations.filter(
+    (reservation) =>
+      (RESERVATION_CONFLICT_STATUSES as readonly string[]).includes(reservation.status)
+      && reservation.endDate >= today,
+  )
+}
+
+function inclusiveCalendarDates(period: RentalPeriod) {
+  const dates: string[] = []
+  let date = period.startDate
+  while (date <= period.endDate) {
+    dates.push(date)
+    date = nextCalendarDate(date)
+  }
+  return dates
+}
+
 /**
  * Lists approved / ready-for-pickup reservations that cannot all be served with the units
  * available right now. A reservation is only flagged when demand on at least one day of its own
@@ -131,22 +163,71 @@ export function findUnfulfillableReservations(input: {
   reservations: ReadonlyArray<ReservationCommitment>
   today: string
 }): UnfulfillableReservation[] {
-  const upcoming = input.reservations.filter(
-    (reservation) =>
-      (RESERVATION_CONFLICT_STATUSES as readonly string[]).includes(reservation.status)
-      && reservation.endDate >= input.today,
-  )
+  const upcoming = upcomingReservations(input.reservations, input.today)
 
-  return upcoming
-    .map((reservation) => ({
-      ...reservation,
-      peakConcurrentReservations: peakConcurrencyWithin(reservation, upcoming),
-    }))
-    .filter((reservation) => reservation.peakConcurrentReservations > input.availableUnits)
-    .sort(
-      (a, b) =>
-        a.startDate.localeCompare(b.startDate)
-        || a.endDate.localeCompare(b.endDate)
-        || a.id.localeCompare(b.id),
-    )
+  return sortUnfulfillableReservations(
+    upcoming
+      .map((reservation) => ({
+        ...reservation,
+        peakConcurrentReservations: peakConcurrencyWithin(reservation, upcoming),
+        availableUnits: input.availableUnits,
+      }))
+      .filter((reservation) => reservation.peakConcurrentReservations > input.availableUnits),
+  )
+}
+
+/**
+ * Same check as findUnfulfillableReservations, but availability is evaluated for each day of a
+ * reservation's own period instead of subtractively from stock held right now. An ongoing rental
+ * only reduces availability on its agreed dates, while overdue units and units still awaiting
+ * clearance keep protecting the dates they cover. This prevents a rental that ends before a future
+ * reservation from being counted as a shortage for that reservation.
+ */
+export function findUnfulfillableReservationsForInventory(input: {
+  inventoryCount: number
+  damagedCount: number
+  heldCommitments: ReadonlyArray<ItemCommitment>
+  reservations: ReadonlyArray<ReservationCommitment>
+  today: string
+}): UnfulfillableReservation[] {
+  const upcoming = upcomingReservations(input.reservations, input.today)
+  const results: UnfulfillableReservation[] = []
+
+  for (const reservation of upcoming) {
+    const dates = inclusiveCalendarDates(reservation)
+    if (dates.length === 0) continue
+    const heldPeriods = blockingPeriodsForItem(input.heldCommitments, reservation.endDate, input.today)
+
+    let peak = 0
+    let minimumAvailable = Number.POSITIVE_INFINITY
+    let conflicts = false
+
+    for (const date of dates) {
+      const concurrent = upcoming.filter(
+        (candidate) => candidate.startDate <= date && date <= candidate.endDate,
+      ).length
+      const heldOnDate = heldPeriods.filter(
+        (period) => period.startDate <= date && date <= period.endDate,
+      ).length
+      const availableOnDate = getAvailableRentableUnits({
+        inventoryCount: input.inventoryCount,
+        damagedCount: input.damagedCount,
+        heldUnits: heldOnDate,
+      })
+
+      peak = Math.max(peak, concurrent)
+      minimumAvailable = Math.min(minimumAvailable, availableOnDate)
+      if (concurrent > availableOnDate) conflicts = true
+    }
+
+    if (conflicts) {
+      results.push({
+        ...reservation,
+        peakConcurrentReservations: peak,
+        availableUnits: minimumAvailable,
+      })
+    }
+  }
+
+  return sortUnfulfillableReservations(results)
 }
