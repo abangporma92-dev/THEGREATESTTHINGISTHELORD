@@ -430,11 +430,11 @@ function CreateListingForm({
   )
 }
 
-function StockCell({ label, value }: { label: string; value: number }) {
+function StockCell({ label, value, className }: { label: string; value: number; className?: string }) {
   return (
-    <div className="rounded-lg bg-muted/60 px-2 py-1.5">
-      <dt className="text-[8px] font-medium uppercase tracking-wide text-muted-foreground">{label}</dt>
-      <dd className="mt-0.5 text-[11px] font-semibold text-foreground">{value}</dd>
+    <div className={cn("flex min-w-0 flex-col justify-between gap-1 rounded-lg bg-muted/60 p-2.5 text-foreground wrap-anywhere", className)}>
+      <dt className="text-xs font-medium opacity-85">{label}</dt>
+      <dd className="text-xl font-semibold leading-tight tabular-nums">{value}</dd>
     </div>
   )
 }
@@ -751,18 +751,18 @@ function OwnerItemCard({
 
       {item.stock ? (
         <section aria-label={`Inventory breakdown for ${item.name}`} className="mt-3 rounded-xl border border-border bg-background/60 p-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-[9px] font-semibold uppercase tracking-wide text-muted-foreground">Stock breakdown</p>
-            <p className="text-[9px] text-muted-foreground">{item.stock.availableNow} available now</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-semibold text-foreground">Stock breakdown</p>
+            <p className="text-xs font-medium text-emerald-800 dark:text-emerald-300 wrap-anywhere">{item.stock.availableNow} available now</p>
           </div>
-          <dl className="mt-2 grid grid-cols-2 gap-1.5 text-[9px] sm:grid-cols-3">
+          <dl className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
             <StockCell label="Total stock" value={item.stock.total} />
-            <StockCell label="Available now" value={item.stock.availableNow} />
+            <StockCell label="Available now" value={item.stock.availableNow} className="bg-emerald-500/10 text-emerald-800 dark:text-emerald-300" />
             <StockCell label="Reserved upcoming" value={item.stock.reservedUpcoming} />
             <StockCell label="Currently rented" value={item.stock.rentedOut} />
-            <StockCell label="Overdue" value={item.stock.overdue} />
+            <StockCell label="Overdue" value={item.stock.overdue} className="bg-amber-500/10 text-amber-800 dark:text-amber-300" />
             <StockCell label="In inspection" value={item.stock.inInspection} />
-            <StockCell label="Damaged / unrentable" value={item.stock.damaged} />
+            <StockCell label="Damaged / unrentable" value={item.stock.damaged} className="col-span-full bg-rose-500/10 text-rose-800 dark:text-rose-300" />
           </dl>
           {item.stock.conflictingReservations > 0 ? (
             <p role="alert" className="mt-2 flex gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 px-2 py-1.5 text-[9px] font-medium leading-relaxed text-amber-800">
