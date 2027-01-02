@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto"
 import { and, eq, like, or } from "drizzle-orm"
 import { db, pool } from "@/lib/db"
 import {
+  dressUnits,
+  dressUnitEvents,
   inventoryAdjustments,
   inventoryConflicts,
   notifications,
@@ -15,7 +17,8 @@ import {
   userProfiles,
 } from "@/lib/db/schema"
 import { addCalendarDays, getAvailableRentableUnits, getManilaToday } from "@/lib/rental-availability"
-import { countHeldUnits, getReturnDeadline } from "@/lib/rental-lifecycle"
+import { mutateOwnerUnit, readOwnerInventory, readOwnerUnitHistory } from "@/lib/dress-units"
+import { countHeldUnits, getReturnDeadline, HELD_UNIT_STATUSES } from "@/lib/rental-lifecycle"
 import { syncOverdueRentals } from "@/lib/rental-sync"
 import { getRentalOverviewForUser } from "@/lib/rental-data"
 import { recheckInventoryConflicts } from "@/lib/inventory-conflicts"
@@ -29,7 +32,6 @@ import {
   deactivateOwnerStoreItem,
   describeDeactivateStoreItemFailure,
   previewStoreItemDamage,
-  reportStoreItemDamage,
   saveOwnerStoreItemChanges,
 } from "@/lib/store-items"
 
@@ -67,6 +69,7 @@ type SeedOptions = {
   storeName?: string
   itemName?: string
   requests?: SeedRequest[]
+  legacyUnassigned?: boolean
 }
 
 async function seedScenario(options: SeedOptions = {}) {
@@ -107,7 +110,11 @@ async function seedScenario(options: SeedOptions = {}) {
     const id = request.id ?? `${runId}-request-${index + 1}`
     requestIds.push(id)
     const endDate = addCalendarDays(today, request.endOffset)
+    const held = (HELD_UNIT_STATUSES as readonly string[]).includes(request.status)
+    const [unit] = held && !options.legacyUnassigned ? await db.select().from(dressUnits).where(and(eq(dressUnits.itemId, itemId), eq(dressUnits.status, "available"))).limit(1) : []
+    if (unit) await db.update(dressUnits).set({ status: "held" }).where(eq(dressUnits.id, unit.id))
     await db.insert(rentalRequests).values({
+      unitId: unit?.id ?? null,
       id,
       renterUserId: `${runId}-renter-${index + 1}`,
       ownerUserId,
@@ -156,6 +163,25 @@ async function loadItem(itemId: string) {
   return item
 }
 
+async function availableDress(itemId: string) {
+  const [unit] = await db.select().from(dressUnits).where(and(eq(dressUnits.itemId, itemId), eq(dressUnits.status, "available"))).limit(1)
+  return unit
+}
+
+async function fixtureUnitMutation(owner: string, itemId: string, action: "repair" | "retire", status: "damaged" | "available") {
+  const [unit] = await db.select().from(dressUnits).where(and(eq(dressUnits.itemId,itemId),eq(dressUnits.status,status))).limit(1)
+  return mutateOwnerUnit(owner,{action,itemId,unitId:unit?.id ?? "",reason:"Confirmed physical condition",quantity:0,requestId:"",confirmed:true,clientId:randomUUID()})
+}
+
+async function reportStoreItemDamage(owner: string, _store: string, input: {itemId:string;units:number;reason:string;clientRequestId:string;confirmed:boolean}) {
+  const [prior] = await db.select().from(dressUnitEvents).where(eq(dressUnitEvents.id,"unit-operation:"+input.clientRequestId))
+  const unit = await availableDress(input.itemId)
+  const before = await loadItem(input.itemId)
+  const result = await mutateOwnerUnit(owner,{action:"damage",itemId:input.itemId,unitId:input.units === 1 ? prior?.unitId ?? unit?.id ?? "" : "",reason:input.reason,quantity:0,requestId:"",confirmed:input.confirmed,clientId:input.clientRequestId})
+  if (!result.ok) return result
+  return {ok:true as const,damagedBefore:before.damagedCount,damagedAfter:(await loadItem(input.itemId)).damagedCount,alreadyRecorded:!!prior}
+}
+
 async function loadRequest(requestId: string) {
   const [request] = await db.select().from(rentalRequests).where(eq(rentalRequests.id, requestId))
   assert.ok(request, "seeded rental request should exist")
@@ -196,7 +222,7 @@ test("pickup before the scheduled start date is rejected and leaves the reservat
   })
   t.after(() => cleanup(scenario.runId))
 
-  const result = await confirmRentalPickupOperation(scenario.ownerUserId, scenario.requestIds[0])
+  const result = await confirmRentalPickupOperation(scenario.ownerUserId, scenario.requestIds[0], (await availableDress(scenario.itemId))?.id)
   assert.equal(result.ok, false)
   if (!result.ok) {
     assert.match(result.error, /scheduled for pickup on/)
@@ -215,7 +241,7 @@ test("pickup on the scheduled start date succeeds when inventory is available", 
   })
   t.after(() => cleanup(scenario.runId))
 
-  const result = await confirmRentalPickupOperation(scenario.ownerUserId, scenario.requestIds[0])
+  const result = await confirmRentalPickupOperation(scenario.ownerUserId, scenario.requestIds[0], (await availableDress(scenario.itemId))?.id)
   assert.equal(result.ok, true)
 
   const request = await loadRequest(scenario.requestIds[0])
@@ -231,7 +257,7 @@ test("pickup after the agreed end date has passed is rejected", async (t) => {
   })
   t.after(() => cleanup(scenario.runId))
 
-  const result = await confirmRentalPickupOperation(scenario.ownerUserId, scenario.requestIds[0])
+  const result = await confirmRentalPickupOperation(scenario.ownerUserId, scenario.requestIds[0], (await availableDress(scenario.itemId))?.id)
   assert.equal(result.ok, false)
   if (!result.ok) {
     assert.match(result.error, /agreed rental period ended/)
@@ -588,20 +614,13 @@ test("damage reporting works when ordinary stock edits would reject the same sho
   })
   t.after(() => cleanup(scenario.runId))
 
-  const stockReduction = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
-    inventoryCount: 1,
-  })
+  const stockReduction = await fixtureUnitMutation(scenario.ownerUserId, scenario.itemId, "retire", "available")
   assert.equal(stockReduction.ok, false)
-  if (!stockReduction.ok) {
-    assert.equal(stockReduction.reason, "reserved_stock")
-    if (stockReduction.reason === "reserved_stock") assert.equal(stockReduction.requiredUnits, 2)
-  }
+  if (!stockReduction.ok) assert.match(stockReduction.error, /insufficient stock/)
 
-  const genericDamageIncrease = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
-    damagedCount: 1,
-  })
+  const genericDamageIncrease = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, { damagedCount: 1 })
   assert.equal(genericDamageIncrease.ok, false)
-  if (!genericDamageIncrease.ok) assert.equal(genericDamageIncrease.reason, "damage_report_required")
+  if (!genericDamageIncrease.ok) assert.equal(genericDamageIncrease.reason, "individual_units_required")
 
   const reported = await reportStoreItemDamage(scenario.ownerUserId, scenario.storeName, {
     itemId: scenario.itemId,
@@ -674,9 +693,7 @@ test("resolved conflicts disappear from active warnings and a recurring incident
   assert.equal(firstConflicts.length, 2)
 
   // Repair the damaged unit: damaged count returns to 0 and stock can cover both reservations again.
-  const repaired = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
-    damagedCount: 0,
-  })
+  const repaired = await fixtureUnitMutation(scenario.ownerUserId, scenario.itemId, "repair", "damaged")
   assert.deepEqual(repaired, { ok: true })
 
   const activeAfterRepair = await db
@@ -809,28 +826,15 @@ test("partial repair is accepted, updates the shortage warning, and records repa
     inventoryCount: 1,
   })
   assert.equal(blockedReduction.ok, false)
-  if (!blockedReduction.ok && blockedReduction.reason === "reserved_stock") {
-    assert.equal(blockedReduction.requiredUnits, 2)
-  } else {
-    assert.fail("stock reduction below damaged stock should be rejected")
-  }
-  const blockedCombined = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
-    inventoryCount: 1,
-    damagedCount: 1,
-  })
+  if (!blockedReduction.ok) assert.equal(blockedReduction.reason,"individual_units_required")
+  const blockedCombined = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, { inventoryCount: 1, damagedCount: 1 })
   assert.equal(blockedCombined.ok, false)
-  if (!blockedCombined.ok && blockedCombined.reason === "reserved_stock") {
-    assert.equal(blockedCombined.requiredUnits, 3)
-  } else {
-    assert.fail("stock reduction combined with a repair should still be rejected")
-  }
+  if (!blockedCombined.ok) assert.equal(blockedCombined.reason,"individual_units_required")
   const unchanged = await loadItem(scenario.itemId)
   assert.equal(unchanged.inventoryCount, 2)
   assert.equal(unchanged.damagedCount, 2)
 
-  const firstRepair = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
-    damagedCount: 1,
-  })
+  const firstRepair = await fixtureUnitMutation(scenario.ownerUserId, scenario.itemId, "repair", "damaged")
   assert.deepEqual(firstRepair, { ok: true })
 
   const afterFirst = await loadItem(scenario.itemId)
@@ -888,11 +892,9 @@ test("partial repair is accepted, updates the shortage warning, and records repa
     damagedCount: 2,
   })
   assert.equal(damageIncrease.ok, false)
-  if (!damageIncrease.ok) assert.equal(damageIncrease.reason, "damage_report_required")
+  if (!damageIncrease.ok) assert.equal(damageIncrease.reason, "individual_units_required")
 
-  const secondRepair = await saveOwnerStoreItemChanges(scenario.ownerUserId, scenario.storeName, scenario.itemId, {
-    damagedCount: 0,
-  })
+  const secondRepair = await fixtureUnitMutation(scenario.ownerUserId, scenario.itemId, "repair", "damaged")
   assert.deepEqual(secondRepair, { ok: true })
 
   const afterSecond = await loadItem(scenario.itemId)
@@ -959,7 +961,7 @@ test("unauthorized accounts cannot alter another owner's inventory", async (t) =
     confirmed: true,
   })
   assert.equal(wrongStoreAttempt.ok, false)
-  if (!wrongStoreAttempt.ok) assert.match(wrongStoreAttempt.error, /Only the owner of this shop/)
+  if (!wrongStoreAttempt.ok) assert.match(wrongStoreAttempt.error, /not assigned to your shop/)
 
   const removalAttempt = await deactivateOwnerStoreItem(attacker.ownerUserId, attacker.storeName, victim.itemId)
   assert.equal(removalAttempt.ok, false)
@@ -1001,7 +1003,7 @@ test("failed operations do not leave partially updated records", async (t) => {
     confirmed: true,
   })
   assert.equal(excessiveDamage.ok, false)
-  if (!excessiveDamage.ok) assert.match(excessiveDamage.error, /has only 2 rentable units/)
+  if (!excessiveDamage.ok) assert.match(excessiveDamage.error, /Choose a dress belonging/)
 
   const item = await loadItem(scenario.itemId)
   assert.equal(item.damagedCount, 0)
@@ -1024,7 +1026,7 @@ test("failed operations do not leave partially updated records", async (t) => {
     confirmed: false,
   })
   assert.equal(unconfirmed.ok, false)
-  if (!unconfirmed.ok) assert.match(unconfirmed.error, /Confirm the damage report/)
+  if (!unconfirmed.ok) assert.match(unconfirmed.error, /confirm the physical change/)
   assert.equal((await loadItem(scenario.itemId)).damagedCount, 0)
 
   const missingReason = await reportStoreItemDamage(scenario.ownerUserId, scenario.storeName, {
@@ -1041,6 +1043,103 @@ test("failed operations do not leave partially updated records", async (t) => {
     .from(inventoryAdjustments)
     .where(eq(inventoryAdjustments.itemId, scenario.itemId))
   assert.equal(adjustmentsAfter.length, 0)
+})
+
+
+test("new listing has unique stable codes; add and retire are confirmed, idempotent and preserve history", async t => {
+  const s = await seedScenario({inventoryCount:4})
+  t.after(() => cleanup(s.runId))
+  const original = await db.select().from(dressUnits).where(eq(dressUnits.itemId,s.itemId))
+  assert.equal(original.length,4); assert.equal(new Set(original.map(u=>u.code)).size,4)
+  assert.ok(original.every(u=>u.status==="available"))
+  const base = {itemId:s.itemId,unitId:"",requestId:"",quantity:2,confirmed:true,reason:"Two matching dresses purchased",clientId:randomUUID()}
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...base,action:"add"})).ok,true)
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...base,action:"add"})).ok,true)
+  assert.equal((await loadItem(s.itemId)).inventoryCount,6)
+  const retire = {...base,action:"retire" as const,unitId:original[0].id,reason:"Dress physically retired",clientId:randomUUID()}
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,retire)).ok,true)
+  assert.equal((await loadItem(s.itemId)).inventoryCount,5)
+  const history = await readOwnerUnitHistory(s.ownerUserId, original[0].id)
+  assert.ok(history?.some(e=>e.action==="retire"))
+  assert.ok(history?.some(e=>e.action==="added"))
+  const [retired]=await db.select().from(dressUnits).where(eq(dressUnits.id,original[0].id))
+  assert.equal(retired.code,original[0].code); assert.equal(retired.status,"retired")
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...retire,action:"repair",clientId:randomUUID()})).ok,false)
+})
+
+test("simultaneous pickups cannot assign the same physical dress; separate dress can be handed over", async t => {
+  const s = await seedScenario({inventoryCount:2,requests:[{status:"Ready for Pickup",startOffset:0,endOffset:2},{status:"Ready for Pickup",startOffset:0,endOffset:2}]})
+  t.after(()=>cleanup(s.runId))
+  const units = await db.select().from(dressUnits).where(eq(dressUnits.itemId,s.itemId))
+  assert.equal((await confirmRentalPickupOperation(s.ownerUserId,s.requestIds[0])).ok,false)
+  const results=await Promise.all(s.requestIds.map(id=>confirmRentalPickupOperation(s.ownerUserId,id,units[0].id)))
+  assert.equal(results.filter(r=>r.ok).length,1)
+  const winner=results.findIndex(r=>r.ok), loser=1-winner
+  assert.equal((await loadRequest(s.requestIds[winner])).unitId,units[0].id)
+  assert.equal((await loadRequest(s.requestIds[loser])).unitId,null)
+  assert.equal((await confirmRentalPickupOperation(s.ownerUserId,s.requestIds[loser],units[1].id)).ok,true)
+  assert.equal((await loadRequest(s.requestIds[loser])).unitId,units[1].id)
+  const rows=await readOwnerInventory(s.ownerUserId)
+  assert.equal(rows?.[0].units.filter(u=>u.status==="held").length,2)
+})
+
+test("return inspection can require cleaning; transaction completes without releasing physical stock; verified cleaning restores it", async t => {
+  const s=await seedScenario({inventoryCount:1,requests:[{status:"Ready for Pickup",startOffset:0,endOffset:3}]})
+  t.after(()=>cleanup(s.runId))
+  const unit=(await availableDress(s.itemId))!
+  assert.equal((await confirmRentalPickupOperation(s.ownerUserId,s.requestIds[0],unit.id)).ok,true)
+  assert.equal((await recordRentalReturnOperation(s.ownerUserId,s.requestIds[0])).ok,true)
+  const inspection={condition:"Good",componentsComplete:true,missingComponents:"",damageDescription:"",notes:"Cleaning needed",rentable:false,cleaningRequired:true}
+  assert.equal((await submitReturnInspectionOperation(s.ownerUserId,s.requestIds[0],{...inspection,rentable:true})).ok,false)
+  assert.equal((await submitReturnInspectionOperation(s.ownerUserId,s.requestIds[0],{...inspection,condition:"Damaged",damageDescription:"Tear"})).ok,false)
+  assert.equal((await submitReturnInspectionOperation(s.ownerUserId,s.requestIds[0],inspection)).ok,true)
+  assert.equal(await availableUnitsFor(s.itemId),0)
+  assert.equal((await completeRentalClearanceOperation(s.ownerUserId,s.requestIds[0],true)).ok,true)
+  assert.equal((await loadRequest(s.requestIds[0])).status,"Completed")
+  assert.equal((await loadRequest(s.requestIds[0])).unitId,unit.id)
+  assert.equal((await loadItem(s.itemId)).damagedCount,1)
+  assert.equal(await availableUnitsFor(s.itemId),0)
+  assert.equal((await db.select().from(dressUnits).where(eq(dressUnits.id,unit.id)))[0].status,"cleaning")
+  const base={itemId:s.itemId,unitId:unit.id,requestId:"",quantity:0,reason:"Cleaned and confirmed fit",clientId:randomUUID(),action:"cleaned" as const}
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...base,confirmed:false})).ok,false)
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...base,confirmed:true})).ok,true)
+  assert.equal(await availableUnitsFor(s.itemId),1)
+  assert.equal((await db.select().from(dressUnits).where(eq(dressUnits.id,unit.id)))[0].status,"available")
+  const history=await readOwnerUnitHistory(s.ownerUserId,unit.id)
+  assert.deepEqual(new Set(history?.map(e=>e.action)),new Set(["added","pickup","return","inspection","clearance","cleaned"]))
+})
+
+test("legacy active rentals remain unassigned until owner confirms an actual dress; historical completed rentals are not backfilled", async t=>{
+  const s=await seedScenario({inventoryCount:2,legacyUnassigned:true,requests:[{status:"Ongoing",startOffset:-1,endOffset:2},{status:"Completed",startOffset:-8,endOffset:-5},{status:"Ready for Pickup",startOffset:0,endOffset:2}]})
+  t.after(()=>cleanup(s.runId))
+  const unit=(await availableDress(s.itemId))!
+  assert.equal((await loadRequest(s.requestIds[0])).unitId,null)
+  assert.equal((await confirmRentalPickupOperation(s.ownerUserId,s.requestIds[2],unit.id)).ok,false)
+  assert.equal((await recordRentalReturnOperation(s.ownerUserId,s.requestIds[0])).ok,false)
+  const base={itemId:s.itemId,unitId:unit.id,requestId:s.requestIds[0],quantity:0,reason:"Matched dress to existing rental",confirmed:true,clientId:randomUUID()}
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...base,action:"damage"})).ok,false)
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...base,action:"reconcile"})).ok,true)
+  assert.equal((await loadRequest(s.requestIds[0])).unitId,unit.id)
+  assert.equal((await loadRequest(s.requestIds[1])).unitId,null)
+  assert.equal((await recordRentalReturnOperation(s.ownerUserId,s.requestIds[0])).ok,true)
+  assert.equal((await readOwnerInventory(s.ownerUserId))?.[0].unassigned.length,0)
+})
+
+test("unit identity, held state and aggregate stock cannot be bypassed by other owners or arbitrary count writes", async t=>{
+  const s=await seedScenario({inventoryCount:2,requests:[{status:"Ready for Pickup",startOffset:0,endOffset:2}]})
+  const other=await seedScenario({inventoryCount:1})
+  t.after(()=>cleanup(s.runId));t.after(()=>cleanup(other.runId))
+  const unit=(await availableDress(s.itemId))!, foreign=(await availableDress(other.itemId))!
+  const input={action:"damage" as const,itemId:s.itemId,unitId:unit.id,requestId:"",quantity:0,reason:"Reported tear",confirmed:true,clientId:randomUUID()}
+  assert.equal((await mutateOwnerUnit(other.ownerUserId,input)).ok,false)
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...input,unitId:foreign.id})).ok,false)
+  assert.equal(await readOwnerUnitHistory(other.ownerUserId,unit.id),null)
+  assert.equal((await confirmRentalPickupOperation(s.ownerUserId,s.requestIds[0],foreign.id)).ok,false)
+  assert.equal((await confirmRentalPickupOperation(s.ownerUserId,s.requestIds[0],unit.id)).ok,true)
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,input)).ok,false)
+  assert.equal((await mutateOwnerUnit(s.ownerUserId,{...input,action:"retire",clientId:randomUUID()})).ok,false)
+  await assert.rejects(db.update(storeItems).set({inventoryCount:9}).where(eq(storeItems.id,s.itemId)))
+  assert.equal((await loadItem(s.itemId)).inventoryCount,2)
 })
 
 after(async () => {

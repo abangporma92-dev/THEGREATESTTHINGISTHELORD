@@ -6,7 +6,6 @@ import { useRouter } from "next/navigation"
 import { authClient } from "@/lib/auth/client"
 import { updateOwnerShopDescription } from "@/lib/account-actions"
 import {
-  type DamageReportInput,
   type Item,
   type Notification,
   type RentalMessage,
@@ -36,10 +35,8 @@ import {
   updateRentalRequestStatus,
 } from "@/lib/rental-actions"
 import {
-  previewOwnerStoreItemDamage,
   refreshStoreCatalog,
   removeOwnerStoreItem,
-  reportOwnerStoreItemDamage,
   updateOwnerStoreItem,
 } from "@/lib/inventory-actions"
 import { AppShell, type AppTab } from "@/components/abang/app-shell"
@@ -225,39 +222,6 @@ export function RentalApp({
     }
   }
 
-  async function handlePreviewDamage(id: string, units: number) {
-    setActionError("")
-    try {
-      const result = await previewOwnerStoreItemDamage(id, units)
-      if (!result.success) {
-        setActionError(result.error)
-        return result
-      }
-      return result
-    } catch {
-      const error = "We couldn't preview this damage report. Please try again."
-      setActionError(error)
-      return { success: false as const, error }
-    }
-  }
-
-  async function handleReportDamage(id: string, input: DamageReportInput) {
-    setActionError("")
-    try {
-      const result = await reportOwnerStoreItemDamage({ itemId: id, ...input })
-      if (!result.success) {
-        setActionError(result.error)
-        return result
-      }
-      void mutateCatalog()
-      return result
-    } catch {
-      const error = "We couldn't save this damage report. Please try again."
-      setActionError(error)
-      return { success: false as const, error }
-    }
-  }
-
   async function handleCreateItem(input: NewStoreItemInput): Promise<NewStoreItemResult> {
     setActionError("")
     const formData = new FormData()
@@ -325,6 +289,7 @@ export function RentalApp({
     setReceivedReviews(overview.receivedReviews)
     if (overview.shopRating) setShopRating(overview.shopRating)
     void mutateOverview({ ...overview, shopRating: overview.shopRating ?? shopRating }, { revalidate: false })
+    void mutateCatalog()
   }
 
   async function handleMarkNotificationRead(id: string) {
@@ -521,10 +486,10 @@ export function RentalApp({
     }
   }
 
-  async function handleConfirmPickup(id: string): Promise<boolean> {
+  async function handleConfirmPickup(id: string, unitId: string): Promise<boolean> {
     setActionError("")
     try {
-      const result = await confirmRentalPickup(id)
+      const result = await confirmRentalPickup(id, unitId)
       if (!result.success) {
         setActionError(result.error)
         return false
@@ -768,8 +733,7 @@ export function RentalApp({
           onUploadPhoto={handleUploadItemPhoto}
           onCreateItem={handleCreateItem}
           onRemoveItem={handleRemoveItem}
-          onPreviewDamage={handlePreviewDamage}
-          onReportDamage={handleReportDamage}
+          onInventoryChanged={() => { void mutateCatalog(); void mutateOverview() }}
           onViewRentals={() => setScreen("owner-requests")}
         />
       ) : null}

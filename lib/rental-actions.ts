@@ -687,7 +687,7 @@ export async function markRentalReadyForPickup(requestIdInput: unknown): Promise
   }
 }
 
-export async function confirmRentalPickup(requestIdInput: unknown): Promise<ActionResult> {
+export async function confirmRentalPickup(requestIdInput: unknown, unitIdInput: unknown): Promise<ActionResult> {
   try {
     const currentUser = await getCurrentUser()
     if (!currentUser) return { success: false as const, error: "Your session expired. Sign in again to confirm pickup." }
@@ -698,7 +698,7 @@ export async function confirmRentalPickup(requestIdInput: unknown): Promise<Acti
       return { success: false as const, error: "Only the store owner can confirm that an item was picked up." }
     }
 
-    const result = await confirmRentalPickupOperation(currentUser.id, requestId)
+    const result = await confirmRentalPickupOperation(currentUser.id, requestId, typeof unitIdInput === "string" && unitIdInput.length <= 120 ? unitIdInput : undefined)
     if (!result.ok) return { success: false as const, error: result.error }
     return { success: true as const, overview: await getRentalOverviewForUser(currentUser.id) }
   } catch (error) {

@@ -252,7 +252,7 @@ export function StatusScreen({
             <InspectionItem label="Item condition" value={request.returnCondition ? RETURN_CONDITION_LABELS[request.returnCondition] : "—"} />
             <InspectionItem label="Components" value={request.componentsComplete === null ? "—" : request.componentsComplete ? "Complete" : "Missing components"} />
             {request.missingComponents ? <InspectionItem label="Missing components" value={request.missingComponents} /> : null}
-            <InspectionItem label="Fit to rent again" value={request.rentableAfterInspection === null ? "Pending" : request.rentableAfterInspection ? "Yes" : "No — not rentable yet"} />
+            <InspectionItem label="Fit to rent again" value={request.rentableAfterInspection === null ? "Pending" : request.cleaningRequired ? "Cleaning required" : request.rentableAfterInspection ? "Yes" : "No — not rentable yet"} />
             {request.inspectedAt ? <InspectionItem label="Inspected on" value={formatManilaDateTime(request.inspectedAt)} /> : null}
             {request.damageDescription ? <InspectionItem label="Damage description" value={request.damageDescription} wide /> : null}
             {request.inspectionNotes ? <InspectionItem label="Shop notes" value={request.inspectionNotes} wide /> : null}
