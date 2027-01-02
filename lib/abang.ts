@@ -138,6 +138,10 @@ export interface RentalRequest {
   id: string
   itemId: string
   itemName: string
+  unitCode?: string | null
+  cleaningRequired?: boolean
+  pickupUnits?: Array<{ id: string; code: string }>
+  needsUnitReconciliation?: boolean
   store: string
   customerName: string
   startDate: string

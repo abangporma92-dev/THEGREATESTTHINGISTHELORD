@@ -35,6 +35,8 @@ export const rentalRequests = pgTable("rental_requests", {
   renterUserId: text("renter_user_id").notNull(),
   ownerUserId: text("owner_user_id").notNull(),
   itemId: text("item_id").notNull(),
+  unitId: text("unit_id"),
+  cleaningRequired: boolean("cleaning_required").notNull().default(false),
   itemName: text("item_name").notNull(),
   storeName: text("store_name").notNull(),
   customerName: text("customer_name").notNull(),
@@ -242,3 +244,29 @@ export const inventoryAdjustments = pgTable("inventory_adjustments", {
       )`,
   ),
 ])
+
+export const DRESS_UNIT_STATUSES = ["available", "held", "damaged", "cleaning", "retired"] as const
+export const dressUnits = pgTable("dress_units", {
+  id: text("id").primaryKey().default(sql`gen_random_uuid()::text`),
+  itemId: text("item_id").notNull().references(() => storeItems.id, { onDelete: "cascade" }),
+  code: text("code").notNull().unique().default(sql`'D-' || nextval('dress_unit_code_seq')::text`),
+  status: text("status", { enum: DRESS_UNIT_STATUSES }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  index("dress_units_item_status_idx").on(table.itemId, table.status),
+  uniqueIndex("dress_units_id_item_unique").on(table.id, table.itemId),
+  check("dress_units_status_check", sql`${table.status} IN ('available','held','damaged','cleaning','retired')`),
+])
+
+export const dressUnitEvents = pgTable("dress_unit_events", {
+  id: text("id").primaryKey().default(sql`gen_random_uuid()::text`),
+  unitId: text("unit_id").notNull().references(() => dressUnits.id, { onDelete: "cascade" }),
+  actorUserId: text("actor_user_id"),
+  requestId: text("request_id"),
+  action: text("action").notNull(),
+  reason: text("reason").notNull(),
+  fromStatus: text("from_status", { enum: DRESS_UNIT_STATUSES }),
+  toStatus: text("to_status", { enum: DRESS_UNIT_STATUSES }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [index("dress_unit_events_unit_date_idx").on(table.unitId, table.createdAt)])

@@ -5,17 +5,15 @@ import { AlertTriangle, ImagePlus, LoaderCircle, Plus, Search, Star, Store, Tras
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import {
-  formatDateRange,
   getItemAvailability,
   type Availability,
-  type DamageReportInput,
-  type DamageReportPreview,
   type Item,
   type Notification,
   type ShopRatingSummary,
 } from "@/lib/abang"
 import { NotificationCenter } from "./notification-center"
 import { StatusBadge } from "./ui"
+import { OwnerInventoryPanel } from "./owner-inventory-panel"
 
 export type OwnerActionResult =
   | { success: true }
@@ -23,10 +21,6 @@ export type OwnerActionResult =
 export type OwnerItemChanges = Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">> & {
   damagedCount?: number
 }
-export type DamageReportPreviewResult = { success: true; preview: DamageReportPreview } | { success: false; error: string }
-export type DamageReportResult =
-  | { success: true; damagedBefore: number; damagedAfter: number; alreadyRecorded: boolean }
-  | { success: false; error: string }
 export type NewStoreItemInput = {
   name: string
   description: string
@@ -55,8 +49,7 @@ export function OwnerItemsScreen({
   onUploadPhoto,
   onCreateItem,
   onRemoveItem,
-  onPreviewDamage,
-  onReportDamage,
+  onInventoryChanged,
   onViewRentals,
 }: {
   shopName: string
@@ -71,10 +64,11 @@ export function OwnerItemsScreen({
   onUploadPhoto: (id: string, file: File) => Promise<OwnerActionResult>
   onCreateItem: (input: NewStoreItemInput) => Promise<NewStoreItemResult>
   onRemoveItem: (id: string) => Promise<OwnerActionResult>
-  onPreviewDamage: (id: string, units: number) => Promise<DamageReportPreviewResult>
-  onReportDamage: (id: string, input: DamageReportInput) => Promise<DamageReportResult>
+  onInventoryChanged: () => void
   onViewRentals: () => void
 }) {
+  const [section, setSection] = useState<"listings" | "inventory">("listings")
+  const [inventoryItemId, setInventoryItemId] = useState<string | undefined>()
   const [showCreateForm, setShowCreateForm] = useState(false)
   const [shopQuery, setShopQuery] = useState("")
   const [isEditingShopDescription, setIsEditingShopDescription] = useState(false)
@@ -216,6 +210,11 @@ export function OwnerItemsScreen({
         </div>
       </section>
 
+      <div className="grid grid-cols-2 gap-2 rounded-2xl border border-border bg-card p-1" aria-label="Shop sections">
+        <button type="button" aria-pressed={section === "listings"} onClick={() => setSection("listings")} className={cn("rounded-xl px-3 py-2.5 text-sm font-semibold", section === "listings" ? "bg-primary text-primary-foreground" : "text-muted-foreground")}>Listings</button>
+        <button type="button" aria-pressed={section === "inventory"} onClick={() => setSection("inventory")} className={cn("rounded-xl px-3 py-2.5 text-sm font-semibold", section === "inventory" ? "bg-primary text-primary-foreground" : "text-muted-foreground")}>Inventory</button>
+      </div>
+      {section === "inventory" ? <OwnerInventoryPanel initialItemId={inventoryItemId} onChanged={onInventoryChanged} onViewRentals={onViewRentals} /> : <>
       <section aria-labelledby="shop-listings-title" className="flex flex-col gap-3">
         <header className="flex items-center justify-between gap-2">
           <div className="min-w-0">
@@ -282,13 +281,13 @@ export function OwnerItemsScreen({
               onUpdateItem={onUpdateItem}
               onUploadPhoto={onUploadPhoto}
               onRemoveItem={onRemoveItem}
-              onPreviewDamage={onPreviewDamage}
-              onReportDamage={onReportDamage}
+              onOpenInventory={() => { setInventoryItemId(item.id); setSection("inventory") }}
               onViewRentals={onViewRentals}
             />
           ))}
         </ul>
       )}
+      </>}
     </main>
   )
 }
@@ -444,38 +443,25 @@ function OwnerItemCard({
   onUpdateItem,
   onUploadPhoto,
   onRemoveItem,
-  onPreviewDamage,
-  onReportDamage,
+  onOpenInventory,
   onViewRentals,
 }: {
   item: Item
   onUpdateItem: (id: string, changes: OwnerItemChanges) => Promise<OwnerActionResult>
   onUploadPhoto: (id: string, file: File) => Promise<OwnerActionResult>
   onRemoveItem: (id: string) => Promise<OwnerActionResult>
-  onPreviewDamage: (id: string, units: number) => Promise<DamageReportPreviewResult>
-  onReportDamage: (id: string, input: DamageReportInput) => Promise<DamageReportResult>
+  onOpenInventory: () => void
   onViewRentals: () => void
 }) {
   const fileRef = useRef<HTMLInputElement>(null)
-  const damageRequestIdRef = useRef<string | null>(null)
   const [descriptionDraft, setDescriptionDraft] = useState(item.description)
   const [priceDraft, setPriceDraft] = useState(String(item.pricePerDay))
-  const [inventoryDraft, setInventoryDraft] = useState(String(item.inventoryCount))
-  const [damagedDraft, setDamagedDraft] = useState(String(item.stock?.damaged ?? 0))
   const [isSaving, setIsSaving] = useState(false)
   const [isRemoving, setIsRemoving] = useState(false)
   const [confirmRemoval, setConfirmRemoval] = useState(false)
   const [removalRequestIds, setRemovalRequestIds] = useState<string[]>([])
   const [itemError, setItemError] = useState("")
   const [statusMessage, setStatusMessage] = useState("")
-  const [showDamageForm, setShowDamageForm] = useState(false)
-  const [damageUnitsDraft, setDamageUnitsDraft] = useState("1")
-  const [damageReason, setDamageReason] = useState("")
-  const [damagePreview, setDamagePreview] = useState<DamageReportPreview | null>(null)
-  const [damageError, setDamageError] = useState("")
-  const [damageStatus, setDamageStatus] = useState("")
-  const [isPreviewingDamage, setIsPreviewingDamage] = useState(false)
-  const [isReportingDamage, setIsReportingDamage] = useState(false)
   const itemReviewCount = item.reviews.filter((review) => review.reviewType === "item").length
   const itemRatingAverage = itemReviewCount
     ? item.reviews.reduce((total, review) => total + (review.reviewType === "item" ? review.rating : 0), 0) / itemReviewCount
@@ -484,8 +470,6 @@ function OwnerItemCard({
   useEffect(() => {
     setDescriptionDraft(item.description)
     setPriceDraft(String(item.pricePerDay))
-    setInventoryDraft(String(item.inventoryCount))
-    setDamagedDraft(String(item.stock?.damaged ?? 0))
   }, [item.description, item.inventoryCount, item.pricePerDay, item.stock?.damaged])
 
   const nextAvailability: Availability = item.availability === "Available" ? "Unavailable" : "Available"
@@ -532,129 +516,8 @@ function OwnerItemCard({
     if (pricePerDay !== item.pricePerDay) await persist({ pricePerDay }, "Daily rate saved.")
   }
 
-  async function saveInventoryCount() {
-    const inventoryCount = Number(inventoryDraft)
-    if (!Number.isInteger(inventoryCount) || inventoryCount < 0 || inventoryCount > 1_000) {
-      setItemError("Set stock between 0 and 1,000 whole units.")
-      setStatusMessage("")
-      return
-    }
-    if (inventoryCount !== item.inventoryCount) await persist({ inventoryCount }, "Stock count saved.")
-  }
-
   async function toggleAvailability() {
     await persist({ availability: nextAvailability }, "Availability saved.")
-  }
-
-  const currentDamagedCount = item.stock?.damaged ?? 0
-  const reportableUnits = item.stock?.availableNow ?? 0
-
-  function resetDamageForm() {
-    setShowDamageForm(false)
-    setDamagePreview(null)
-    setDamageUnitsDraft("1")
-    setDamageReason("")
-    setDamageError("")
-    damageRequestIdRef.current = null
-  }
-
-  function changeDamageUnits(value: string) {
-    setDamageUnitsDraft(value)
-    setDamagePreview(null)
-    setDamageError("")
-    damageRequestIdRef.current = null
-  }
-
-  function changeDamageReason(value: string) {
-    setDamageReason(value)
-    setDamagePreview(null)
-    setDamageError("")
-    damageRequestIdRef.current = null
-  }
-
-  async function reviewDamageReport() {
-    if (isPreviewingDamage || isReportingDamage) return
-    const units = Number(damageUnitsDraft)
-    const reason = damageReason.trim()
-    if (!Number.isInteger(units) || units < 1) {
-      setDamageError("Choose at least 1 damaged unit.")
-      return
-    }
-    if (units > reportableUnits) {
-      setDamageError(`Only ${reportableUnits} rentable ${reportableUnits === 1 ? "unit is" : "units are"} in the shop right now, so at most ${reportableUnits} can be reported as newly damaged.`)
-      return
-    }
-    if (reason.length < 2) {
-      setDamageError("Describe the damage before reporting it.")
-      return
-    }
-    if (reason.length > 500) {
-      setDamageError("Keep the damage description within 500 characters.")
-      return
-    }
-    setIsPreviewingDamage(true)
-    setDamageError("")
-    try {
-      const result = await onPreviewDamage(item.id, units)
-      if (!result.success) {
-        setDamageError(result.error)
-        return
-      }
-      setDamagePreview(result.preview)
-    } catch {
-      setDamageError("We couldn't preview this damage report. Please try again.")
-    } finally {
-      setIsPreviewingDamage(false)
-    }
-  }
-
-  async function confirmDamageReport() {
-    if (!damagePreview || isReportingDamage) return
-    const units = Number(damageUnitsDraft)
-    const reason = damageReason.trim()
-    if (!Number.isInteger(units) || units < 1 || reason.length < 2) {
-      setDamageError("Review the units and damage description before confirming.")
-      return
-    }
-    setIsReportingDamage(true)
-    setDamageError("")
-    damageRequestIdRef.current ??= crypto.randomUUID()
-    try {
-      const result = await onReportDamage(item.id, {
-        units,
-        reason,
-        clientRequestId: damageRequestIdRef.current,
-        confirmed: true,
-      })
-      if (!result.success) {
-        setDamageError(result.error)
-        return
-      }
-      setDamageStatus(`Damage reported: ${result.damagedBefore} → ${result.damagedAfter} damaged ${result.damagedAfter === 1 ? "unit" : "units"}. Existing reservations were preserved.`)
-      setShowDamageForm(false)
-      setDamagePreview(null)
-      setDamageUnitsDraft("1")
-      setDamageReason("")
-      damageRequestIdRef.current = null
-      setItemError("")
-      setStatusMessage("")
-    } catch {
-      setDamageError("We couldn't save this damage report. Please try again.")
-    } finally {
-      setIsReportingDamage(false)
-    }
-  }
-
-  async function saveDamagedCount() {
-    const damagedCount = Number(damagedDraft)
-    if (!Number.isInteger(damagedCount) || damagedCount < 0 || damagedCount > currentDamagedCount) {
-      setItemError(`Choose between 0 and ${currentDamagedCount} repaired units. Use Report damage to record newly damaged units.`)
-      setStatusMessage("")
-      return
-    }
-    if (damagedCount !== currentDamagedCount) {
-      await persist({ damagedCount }, "Damaged stock count updated after repair.")
-    }
   }
 
   async function handlePhoto(event: ChangeEvent<HTMLInputElement>) {
@@ -740,11 +603,10 @@ function OwnerItemCard({
               <input type="number" min={50} max={1_000_000} step={50} inputMode="numeric" value={priceDraft} onChange={(event) => setPriceDraft(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
               <button type="button" disabled={isSaving || isRemoving} onClick={savePrice} className="min-h-7 rounded-full bg-secondary px-2 text-[9px] font-semibold text-foreground disabled:opacity-50">Save rate</button>
             </label>
-            <label className="grid min-w-0 gap-1 text-[9px] font-medium text-muted-foreground">
-              Total physical stock
-              <input type="number" min={0} max={1_000} step={1} inputMode="numeric" value={inventoryDraft} onChange={(event) => setInventoryDraft(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
-              <button type="button" disabled={isSaving || isRemoving} onClick={saveInventoryCount} className="min-h-7 rounded-full bg-secondary px-2 text-[9px] font-semibold text-foreground disabled:opacity-50">Save stock</button>
-            </label>
+            <div className="flex flex-col justify-center gap-1 rounded-lg bg-secondary/60 p-2">
+              <span className="text-xs text-muted-foreground">Physical stock</span>
+              <span className="text-lg font-semibold">{item.inventoryCount}</span>
+            </div>
           </div>
         </div>
       </div>
@@ -762,7 +624,7 @@ function OwnerItemCard({
             <StockCell label="Currently rented" value={item.stock.rentedOut} />
             <StockCell label="Overdue" value={item.stock.overdue} className="bg-amber-500/10 text-amber-800 dark:text-amber-300" />
             <StockCell label="In inspection" value={item.stock.inInspection} />
-            <StockCell label="Damaged / unrentable" value={item.stock.damaged} className="col-span-full bg-rose-500/10 text-rose-800 dark:text-rose-300" />
+            <StockCell label="Damaged / cleaning / unrentable" value={item.stock.damaged} className="col-span-full bg-rose-500/10 text-rose-800 dark:text-rose-300" />
           </dl>
           {item.stock.conflictingReservations > 0 ? (
             <p role="alert" className="mt-2 flex gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 px-2 py-1.5 text-[9px] font-medium leading-relaxed text-amber-800">
@@ -772,96 +634,7 @@ function OwnerItemCard({
               </span>
             </p>
           ) : null}
-          <div className="mt-2 flex items-end gap-2">
-            <label className="grid min-w-0 flex-1 gap-1 text-[9px] font-medium text-muted-foreground">
-              Damaged / unrentable units (after repair)
-              <input type="number" min={0} max={currentDamagedCount} step={1} inputMode="numeric" value={damagedDraft} onChange={(event) => setDamagedDraft(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
-            </label>
-            <button type="button" disabled={isSaving || isRemoving || currentDamagedCount === 0} onClick={saveDamagedCount} className="min-h-8 rounded-full bg-secondary px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
-              Save repaired
-            </button>
-          </div>
-          <p className="mt-1.5 text-[9px] leading-relaxed text-muted-foreground">
-            Damaged items returned from clearance are added here automatically. Lower this count only when a unit is repaired and fit to rent again. Use Report damage, with a description and confirmation, for newly discovered damage.
-          </p>
-          <div className="mt-2 border-t border-border pt-2">
-            {showDamageForm ? (
-              <div className="flex flex-col gap-2 rounded-lg bg-card p-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-[10px] font-semibold text-foreground">Report newly discovered damage</p>
-                    <p className="mt-0.5 text-[9px] leading-relaxed text-muted-foreground">
-                      Records the real physical condition of the dress. Existing reservations are kept and any resulting shortage is reported to you.
-                    </p>
-                  </div>
-                  <button type="button" aria-label="Close damage report" disabled={isReportingDamage} onClick={resetDamageForm} className="grid size-7 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted disabled:opacity-50">
-                    <X aria-hidden="true" className="size-3.5" />
-                  </button>
-                </div>
-                {reportableUnits === 0 ? (
-                  <p className="rounded-lg bg-muted px-2 py-1.5 text-[9px] leading-relaxed text-muted-foreground">
-                    No rentable unit is in the shop right now. A unit that is out with a renter, awaiting inspection, or already recorded as damaged cannot be reported as a newly damaged in-shop unit.
-                  </p>
-                ) : (
-                  <>
-                    <div className="grid gap-2 sm:grid-cols-[120px_minmax(0,1fr)]">
-                      <label className="grid min-w-0 gap-1 text-[9px] font-medium text-muted-foreground">
-                        Damaged units discovered
-                        <input type="number" min={1} max={reportableUnits} step={1} inputMode="numeric" value={damageUnitsDraft} onChange={(event) => changeDamageUnits(event.target.value)} className="h-8 min-w-0 rounded-lg border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
-                        <span className="text-[8px] font-normal">Up to {reportableUnits} in-shop rentable {reportableUnits === 1 ? "unit" : "units"}</span>
-                      </label>
-                      <label className="grid min-w-0 gap-1 text-[9px] font-medium text-muted-foreground">
-                        Damage description (required)
-                        <textarea rows={2} maxLength={500} value={damageReason} onChange={(event) => changeDamageReason(event.target.value)} placeholder="For example, a tear along the hem discovered during inspection." className="w-full min-w-0 resize-y rounded-lg border border-input bg-background px-2 py-1.5 text-[10px] leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30" />
-                      </label>
-                    </div>
-                    {damageError ? <p role="alert" className="rounded-lg bg-destructive/10 px-2 py-1.5 text-[9px] text-destructive">{damageError}</p> : null}
-                    {damagePreview ? (
-                      <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-2 text-[9px] leading-relaxed text-foreground">
-                        <p className="font-semibold text-amber-800">Inventory consequences before confirming</p>
-                        <p className="mt-1">Damaged units: {damagePreview.currentDamaged} → {damagePreview.newDamaged} of {damagePreview.inventoryCount} total.</p>
-                        <p>Rentable units available now: {damagePreview.availableBefore} → {damagePreview.availableAfter}.</p>
-                        {damagePreview.affectedReservations.length > 0 ? (
-                          <>
-                            <p className="mt-1 font-medium text-amber-800">
-                              {damagePreview.affectedReservations.length} existing {damagePreview.affectedReservations.length === 1 ? "reservation will be" : "reservations will be"} short of stock. They are preserved for follow-up:
-                            </p>
-                            <ul className="mt-1 flex flex-col gap-1">
-                              {damagePreview.affectedReservations.map((reservation) => (
-                                <li key={reservation.id} className="rounded-md bg-card px-2 py-1">
-                                  {reservation.customerName} · {formatDateRange(reservation.startDate, reservation.endDate)} ({reservation.status}) — needs {reservation.requiredUnits} {reservation.requiredUnits === 1 ? "unit" : "units"}
-                                </li>
-                              ))}
-                            </ul>
-                          </>
-                        ) : (
-                          <p className="mt-1">Existing approved and ready-for-pickup reservations remain covered.</p>
-                        )}
-                        <div className="mt-2 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-                          <button type="button" disabled={isReportingDamage} onClick={() => setDamagePreview(null)} className="min-h-8 rounded-full border border-border bg-background px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
-                            Edit report
-                          </button>
-                          <button type="button" disabled={isReportingDamage} onClick={confirmDamageReport} className="min-h-8 rounded-full bg-destructive px-3 text-[9px] font-semibold text-white disabled:opacity-50">
-                            {isReportingDamage ? "Saving…" : "Confirm damage report"}
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <button type="button" disabled={isPreviewingDamage || isReportingDamage} onClick={reviewDamageReport} className="min-h-8 self-start rounded-full bg-secondary px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
-                        {isPreviewingDamage ? "Checking…" : "Review inventory consequences"}
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-            ) : (
-              <button type="button" disabled={isSaving || isRemoving} onClick={() => { setShowDamageForm(true); setDamageError(""); setDamagePreview(null) }} className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-border bg-background px-3 text-[9px] font-semibold text-foreground disabled:opacity-50">
-                <AlertTriangle aria-hidden="true" className="size-3" />
-                Report damage
-              </button>
-            )}
-          </div>
-          {damageStatus ? <p role="status" className="mt-2 text-[9px] font-medium text-muted-foreground">{damageStatus}</p> : null}
+          <button type="button" onClick={onOpenInventory} className="mt-3 min-h-9 w-full rounded-xl border border-border bg-card px-3 text-xs font-semibold">Manage individual dresses</button>
         </section>
       ) : null}
 

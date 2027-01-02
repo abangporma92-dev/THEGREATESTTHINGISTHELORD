@@ -1,6 +1,5 @@
 import "server-only"
 
-import { randomUUID } from "node:crypto"
 import { and, asc, desc, eq, inArray } from "drizzle-orm"
 import { type Availability, type DamageReportPreview, type Item, type ItemStockBreakdown, type RentalReview } from "@/lib/abang"
 import { db } from "@/lib/db"
@@ -16,14 +15,12 @@ import {
 } from "@/lib/rental-lifecycle"
 import {
   RESERVATION_CONFLICT_STATUSES,
-  blockingPeriodsForItem,
   findUnfulfillableReservationsForInventory,
   getAvailableRentableUnits,
   getManilaToday,
   maximumConcurrentRentals,
 } from "@/lib/rental-availability"
-import { inventoryAdjustments, rentalRequests, rentalReviews, storeItems, userProfiles } from "@/lib/db/schema"
-import { recheckInventoryConflicts } from "@/lib/inventory-conflicts"
+import { rentalRequests, rentalReviews, storeItems, userProfiles } from "@/lib/db/schema"
 
 export type OwnerStoreItemChanges = Partial<Pick<Item, "pricePerDay" | "availability" | "inventoryCount" | "description">> & {
   imagePathname?: string
@@ -279,14 +276,14 @@ export type SaveStoreItemResult =
   | { ok: true }
   | { ok: false; reason: "not_owner" | "not_found" | "inactive" }
   | { ok: false; reason: "reserved_stock"; requiredUnits: number }
-  | { ok: false; reason: "damage_report_required" }
+  | { ok: false; reason: "individual_units_required" }
 
 export function describeSaveStoreItemFailure(result: Exclude<SaveStoreItemResult, { ok: true }>, requestedUnits?: number) {
   switch (result.reason) {
     case "reserved_stock":
       return `You can't set stock that low: damaged units plus active rentals or reservations need ${result.requiredUnits} unit${result.requiredUnits === 1 ? "" : "s"} for the same dates. Keep at least ${result.requiredUnits}, or wait for those rentals to finish first.`
-    case "damage_report_required":
-      return "Use Report damage to record newly damaged units, with a damage description and confirmation. This field only lowers the damaged count after a repair."
+    case "individual_units_required":
+      return "Manage individual physical dresses in Inventory; counts are calculated automatically."
     case "inactive":
       return "This listing was removed from your shop and can no longer be edited."
     case "not_owner":
@@ -342,46 +339,7 @@ export async function saveOwnerStoreItemChanges(
     if (!ownedItem || ownedItem.storeName !== storeName) return { ok: false, reason: "not_found" }
     if (!ownedItem.isActive) return { ok: false, reason: "inactive" }
 
-    // New physical damage must go through the report-damage action so it carries a description,
-    // an audit record, and the owner's explicit confirmation. This path may only lower the
-    // damaged count when a unit is repaired and returns to rentable stock.
-    if (typeof changes.damagedCount === "number" && changes.damagedCount > ownedItem.damagedCount) {
-      return { ok: false, reason: "damage_report_required" }
-    }
-
-    const nextInventory = typeof changes.inventoryCount === "number" ? changes.inventoryCount : ownedItem.inventoryCount
-    const nextDamaged = typeof changes.damagedCount === "number" ? changes.damagedCount : ownedItem.damagedCount
-    const isRepair = typeof changes.damagedCount === "number" && nextDamaged < ownedItem.damagedCount
-    const reducesInventory = nextInventory < ownedItem.inventoryCount
-
-    if (typeof changes.inventoryCount === "number" || typeof changes.damagedCount === "number") {
-      if (nextDamaged > nextInventory) {
-        return { ok: false, reason: "reserved_stock", requiredUnits: nextDamaged }
-      }
-
-      // Ordinary stock reductions still have to cover damaged units plus active commitments.
-      // A pure repair (lowering only the damaged count) returns a unit to rentable stock, so it
-      // is accepted even while a shortage remains; existing reservations stay intact and the
-      // conflict re-check recalculates the warning with the repaired availability.
-      if (!isRepair || reducesInventory) {
-        const today = getManilaToday()
-        const commitments = await tx
-          .select({
-            status: rentalRequests.status,
-            startDate: rentalRequests.startDate,
-            endDate: rentalRequests.endDate,
-          })
-          .from(rentalRequests)
-          .where(and(
-            eq(rentalRequests.itemId, itemId),
-            inArray(rentalRequests.status, ACTIVE_STOCK_STATUSES),
-          ))
-        const activePeriods = blockingPeriodsForItem(commitments, today, today)
-          .filter((period) => period.endDate >= today)
-        const requiredUnits = nextDamaged + maximumConcurrentRentals(activePeriods)
-        if (requiredUnits > nextInventory) return { ok: false, reason: "reserved_stock", requiredUnits }
-      }
-    }
+    if (changes.inventoryCount !== undefined || changes.damagedCount !== undefined) return { ok: false, reason: "individual_units_required" }
 
     const now = new Date()
     const [updatedItem] = await tx
@@ -397,29 +355,10 @@ export async function saveOwnerStoreItemChanges(
 
     if (!updatedItem) return { ok: false, reason: "inactive" }
 
-    if (isRepair) {
-      const repairedUnits = ownedItem.damagedCount - nextDamaged
-      await tx.insert(inventoryAdjustments).values({
-        id: randomUUID(),
-        itemId,
-        ownerUserId,
-        kind: "repair",
-        previousDamagedCount: ownedItem.damagedCount,
-        newDamagedCount: nextDamaged,
-        previousInventoryCount: ownedItem.inventoryCount,
-        newInventoryCount: nextInventory,
-        reason: `Repaired ${repairedUnits} damaged ${unitLabel(repairedUnits)} and returned ${repairedUnits === 1 ? "it" : "them"} to rentable stock.`,
-        reportedByUserId: ownerUserId,
-        createdAt: now,
-      })
-    }
 
     return { ok: true }
   })
 
-  if (result.ok && (typeof changes.inventoryCount === "number" || typeof changes.damagedCount === "number")) {
-    await recheckInventoryConflicts([itemId])
-  }
   return result
 }
 
@@ -650,168 +589,4 @@ export async function previewStoreItemDamage(
       }),
     },
   }
-}
-
-export type StoreItemDamageReportInput = {
-  itemId: string
-  units: number
-  reason: string
-  clientRequestId?: string | null
-  confirmed?: boolean
-}
-
-export type StoreItemDamageReportResult =
-  | { ok: true; alreadyRecorded: boolean; damagedBefore: number; damagedAfter: number }
-  | { ok: false; error: string }
-
-/**
- * Records a genuine physical-condition change: newly discovered damage. Unlike ordinary stock
- * edits, this action is allowed to reduce rentable availability below existing commitments,
- * because a damaged dress must not be reported as rentable. Existing reservations are preserved
- * and the shared conflict re-check warns the owner about any resulting shortage.
- */
-export async function reportStoreItemDamage(
-  ownerUserId: string,
-  storeName: string,
-  input: StoreItemDamageReportInput,
-): Promise<StoreItemDamageReportResult> {
-  const adjustmentId = input.clientRequestId || randomUUID()
-  const reason = typeof input.reason === "string" ? input.reason.trim() : ""
-
-  if (!input.itemId || input.itemId.length > 120) return { ok: false, error: "Choose a valid dress to update." }
-  if (input.confirmed !== true) return { ok: false, error: "Confirm the damage report before saving it." }
-  if (!Number.isInteger(input.units) || input.units < 1 || input.units > 1_000) {
-    return { ok: false, error: "Choose between 1 and 1,000 damaged units to report." }
-  }
-  if (reason.length < 2 || reason.length > 500) {
-    return { ok: false, error: "Describe the damage in 2 to 500 characters." }
-  }
-
-  const result = await db.transaction(async (tx): Promise<StoreItemDamageReportResult> => {
-    const [profile] = await tx
-      .select({ accountType: userProfiles.accountType, storeName: userProfiles.storeName })
-      .from(userProfiles)
-      .where(eq(userProfiles.userId, ownerUserId))
-      .for("update")
-      .limit(1)
-    if (profile?.accountType !== "owner" || profile.storeName !== storeName) {
-      return { ok: false, error: "Only the owner of this shop can manage its dresses." }
-    }
-
-    const [item] = await tx
-      .select({
-        id: storeItems.id,
-        name: storeItems.name,
-        ownerUserId: storeItems.ownerUserId,
-        storeName: storeItems.storeName,
-        isActive: storeItems.isActive,
-        inventoryCount: storeItems.inventoryCount,
-        damagedCount: storeItems.damagedCount,
-      })
-      .from(storeItems)
-      .where(and(eq(storeItems.id, input.itemId), eq(storeItems.ownerUserId, ownerUserId)))
-      .for("update")
-      .limit(1)
-    if (!item || item.storeName !== storeName) return { ok: false, error: "This dress is not assigned to your store." }
-    if (!item.isActive) return { ok: false, error: "This listing was removed from your shop and can no longer be edited." }
-
-    // Duplicate submissions (double-click, retry) reuse the client request ID and return the
-    // already-recorded adjustment instead of subtracting another unit.
-    const [existingAdjustment] = await tx
-      .select({
-        id: inventoryAdjustments.id,
-        itemId: inventoryAdjustments.itemId,
-        ownerUserId: inventoryAdjustments.ownerUserId,
-        kind: inventoryAdjustments.kind,
-        previousDamagedCount: inventoryAdjustments.previousDamagedCount,
-        newDamagedCount: inventoryAdjustments.newDamagedCount,
-      })
-      .from(inventoryAdjustments)
-      .where(eq(inventoryAdjustments.id, adjustmentId))
-      .limit(1)
-    if (existingAdjustment) {
-      if (
-        existingAdjustment.itemId !== item.id
-        || existingAdjustment.ownerUserId !== ownerUserId
-        || existingAdjustment.kind !== "damage_report"
-      ) {
-        return { ok: false, error: "Reload the page and submit the damage report again." }
-      }
-      return {
-        ok: true,
-        alreadyRecorded: true,
-        damagedBefore: existingAdjustment.previousDamagedCount,
-        damagedAfter: existingAdjustment.newDamagedCount,
-      }
-    }
-
-    const heldRows = await tx
-      .select({ status: rentalRequests.status })
-      .from(rentalRequests)
-      .where(and(
-        eq(rentalRequests.itemId, item.id),
-        inArray(rentalRequests.status, HELD_UNIT_STATUSES),
-      ))
-    const availableBefore = getAvailableRentableUnits({
-      inventoryCount: item.inventoryCount,
-      damagedCount: item.damagedCount,
-      heldUnits: countHeldUnits(heldRows),
-    })
-    if (input.units > availableBefore) {
-      return {
-        ok: false,
-        error: describeDamageCapacityFailure({
-          itemName: item.name,
-          availableUnits: availableBefore,
-          heldUnits: heldRows.length,
-          damagedCount: item.damagedCount,
-          requestedUnits: input.units,
-        }),
-      }
-    }
-
-    const newDamagedCount = item.damagedCount + input.units
-    if (newDamagedCount > item.inventoryCount) {
-      return { ok: false, error: `Damaged units cannot exceed the ${item.inventoryCount} total units in stock.` }
-    }
-
-    const now = new Date()
-    const [updatedItem] = await tx
-      .update(storeItems)
-      .set({ damagedCount: newDamagedCount, updatedAt: now })
-      .where(and(
-        eq(storeItems.id, item.id),
-        eq(storeItems.ownerUserId, ownerUserId),
-        eq(storeItems.storeName, storeName),
-        eq(storeItems.isActive, true),
-      ))
-      .returning({ id: storeItems.id })
-    if (!updatedItem) return { ok: false, error: "This listing was removed from your shop and can no longer be edited." }
-
-    await tx.insert(inventoryAdjustments).values({
-      id: adjustmentId,
-      itemId: item.id,
-      ownerUserId,
-      kind: "damage_report",
-      previousDamagedCount: item.damagedCount,
-      newDamagedCount,
-      previousInventoryCount: item.inventoryCount,
-      newInventoryCount: item.inventoryCount,
-      reason,
-      reportedByUserId: ownerUserId,
-      createdAt: now,
-    })
-
-    return {
-      ok: true,
-      alreadyRecorded: false,
-      damagedBefore: item.damagedCount,
-      damagedAfter: newDamagedCount,
-    }
-  })
-
-  if (result.ok && !result.alreadyRecorded) {
-    await recheckInventoryConflicts([input.itemId])
-  }
-  return result
 }

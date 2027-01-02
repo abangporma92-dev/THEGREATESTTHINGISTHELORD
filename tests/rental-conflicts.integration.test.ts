@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto"
 import { and, eq, like, or } from "drizzle-orm"
 import { db, pool } from "@/lib/db"
 import {
+  dressUnits,
+  userProfiles,
   notifications,
   rentalMessages,
   rentalRequests,
@@ -13,6 +15,7 @@ import {
 } from "@/lib/db/schema"
 import { addCalendarDays, getManilaToday } from "@/lib/rental-availability"
 import { syncOverdueRentals } from "@/lib/rental-sync"
+import { mutateOwnerUnit } from "@/lib/dress-units"
 import { getRentalOverviewForUser } from "@/lib/rental-data"
 
 const today = getManilaToday()
@@ -31,6 +34,7 @@ async function seedScenario(input: ScenarioInput) {
   const itemId = `${runId}-item`
   const overdueId = `${runId}-overdue`
 
+  await db.insert(userProfiles).values({ userId: ownerUserId, accountType: "owner", phone: "+63900000000", storeName: "QA Test Store" })
   await db.insert(storeItems).values({
     id: itemId,
     ownerUserId,
@@ -48,7 +52,10 @@ async function seedScenario(input: ScenarioInput) {
     isActive: true,
   })
 
+  const [unit] = await db.select().from(dressUnits).where(and(eq(dressUnits.itemId,itemId),eq(dressUnits.status,"available"))).limit(1)
+  if (unit) await db.update(dressUnits).set({status:"held"}).where(eq(dressUnits.id,unit.id))
   await db.insert(rentalRequests).values({
+    unitId: unit?.id ?? null,
     id: overdueId,
     renterUserId: `${runId}-renter-a`,
     ownerUserId,
@@ -92,6 +99,7 @@ async function cleanup(runId: string) {
   await db.delete(rentalStatusHistory).where(like(rentalStatusHistory.requestId, `${runId}%`))
   await db.delete(rentalRequests).where(like(rentalRequests.id, `${runId}%`))
   await db.delete(storeItems).where(like(storeItems.id, `${runId}%`))
+  await db.delete(userProfiles).where(like(userProfiles.userId, `${runId}%`))
 }
 
 async function conflictNotificationsFor(overdueId: string) {
@@ -246,7 +254,7 @@ test("existing conflict clears once stock is raised, and pickup stays blocked un
   const beforeStock = await getRentalOverviewForUser(scenario.ownerUserId, { createDueNotifications: false })
   assert.ok(beforeStock.requests.find((request) => request.id === scenario.overdueId)?.scheduleConflict)
 
-  await db.update(storeItems).set({ inventoryCount: 3 }).where(eq(storeItems.id, scenario.itemId))
+  assert.equal((await mutateOwnerUnit(scenario.ownerUserId,{itemId:scenario.itemId,action:"add",unitId:"",requestId:"",quantity:1,confirmed:true,reason:"Fixture stock increase",clientId:randomUUID()})).ok,true)
   const afterStock = await getRentalOverviewForUser(scenario.ownerUserId, { createDueNotifications: false })
   assert.equal(afterStock.requests.find((request) => request.id === scenario.overdueId)?.scheduleConflict, null)
   assert.equal(afterStock.requests.find((request) => request.id === scenario.reservationIds[1])?.pickupBlockedReason, null)
@@ -265,9 +273,11 @@ test("returning and clearing the overdue unit unblocks the remaining reservation
   await syncOverdueRentals(today)
 
   // Simulate reservation #1 collecting the one free unit while A is still overdue.
+  const [free] = await db.select().from(dressUnits).where(and(eq(dressUnits.itemId,scenario.itemId),eq(dressUnits.status,"available"))).limit(1)
+  await db.update(dressUnits).set({status:"held"}).where(eq(dressUnits.id, free.id))
   await db
     .update(rentalRequests)
-    .set({ status: "Ongoing", pickedUpAt: new Date() })
+    .set({ status: "Ongoing", unitId: free.id, pickedUpAt: new Date() })
     .where(eq(rentalRequests.id, scenario.reservationIds[0]))
 
   const whileHeld = await getRentalOverviewForUser(scenario.ownerUserId, { createDueNotifications: false })
@@ -277,6 +287,8 @@ test("returning and clearing the overdue unit unblocks the remaining reservation
   )
 
   // A's unit is returned, inspected, cleared and completed: it returns to rentable stock.
+  const [old] = await db.select({unitId:rentalRequests.unitId}).from(rentalRequests).where(eq(rentalRequests.id,scenario.overdueId))
+  await db.update(dressUnits).set({status:"available"}).where(eq(dressUnits.id,old.unitId!))
   await db
     .update(rentalRequests)
     .set({ status: "Completed", completedAt: new Date() })

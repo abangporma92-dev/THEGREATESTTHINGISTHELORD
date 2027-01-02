@@ -25,6 +25,7 @@ export type ReturnInspectionInput = {
   damageDescription: string
   notes: string
   rentable: boolean
+  cleaningRequired: boolean
 }
 
 type FilterKey =
@@ -94,7 +95,7 @@ export function OwnerScreen({
   onApprove: (id: string) => Promise<boolean>
   onDecline: (id: string) => Promise<boolean>
   onMarkReady: (id: string) => Promise<boolean>
-  onConfirmPickup: (id: string) => Promise<boolean>
+  onConfirmPickup: (id: string, unitId: string) => Promise<boolean>
   onCancel: (id: string, reason: string) => Promise<boolean>
   onRecordReturn: (id: string) => Promise<boolean>
   onSubmitInspection: (id: string, inspection: ReturnInspectionInput) => Promise<boolean>
@@ -105,6 +106,7 @@ export function OwnerScreen({
 }) {
   const [filter, setFilter] = useState<FilterKey>("active")
   const [confirmation, setConfirmation] = useState<{ kind: ConfirmationKind; request: RentalRequest } | null>(null)
+  const [pickupUnit, setPickupUnit] = useState("")
   const [cancelReason, setCancelReason] = useState("")
   const [isConfirming, setIsConfirming] = useState(false)
   const [pendingStatusId, setPendingStatusId] = useState<string | null>(null)
@@ -126,12 +128,12 @@ export function OwnerScreen({
   }, [confirmation])
 
   async function confirmRequestAction() {
-    if (!confirmation || isConfirming) return
+    if (!confirmation || isConfirming || (confirmation.kind === "pickup" && !pickupUnit)) return
     if (confirmation.kind === "cancel" && cancelReason.trim().length < 3) return
     setIsConfirming(true)
     try {
       const completed =
-        confirmation.kind === "pickup" ? await onConfirmPickup(confirmation.request.id)
+        confirmation.kind === "pickup" ? await onConfirmPickup(confirmation.request.id, pickupUnit)
           : confirmation.kind === "return" ? await onRecordReturn(confirmation.request.id)
             : confirmation.kind === "cancel" ? await onCancel(confirmation.request.id, cancelReason.trim())
               : confirmation.kind === "clearance" ? await onCompleteClearance(confirmation.request.id)
@@ -171,6 +173,7 @@ export function OwnerScreen({
 
   function openConfirmation(kind: ConfirmationKind, request: RentalRequest) {
     onClearActionError?.()
+    setPickupUnit("")
     setConfirmation({ kind, request })
   }
 
@@ -237,6 +240,8 @@ export function OwnerScreen({
                 <div className="min-w-0">
                   <h2 className="break-words font-semibold text-card-foreground">{req.itemName}</h2>
                   <p className="text-sm text-muted-foreground">{req.store}</p>
+                  {req.unitCode ? <p className="mt-1 font-mono text-xs font-semibold">Dress: {req.unitCode}</p> : null}
+                  {req.needsUnitReconciliation ? <p role="alert" className="mt-1 text-xs text-destructive">Identify this older rental’s physical dress in Shop → Inventory first.</p> : null}
                 </div>
                 <StatusBadge status={req.status} />
               </div>
@@ -324,7 +329,7 @@ export function OwnerScreen({
                     />
                     <SummaryCell
                       label="Fit to rent again"
-                      value={req.rentableAfterInspection === null ? "Pending" : req.rentableAfterInspection ? "Yes — returns to available stock after clearance" : "No — stays unavailable as damaged stock"}
+                      value={req.rentableAfterInspection === null ? "Pending" : req.cleaningRequired ? "Cleaning required" : req.rentableAfterInspection ? "Yes — returns to available stock after clearance" : "No — stays unavailable as damaged stock"}
                     />
                     {req.inspectedAt ? <SummaryCell label="Inspected" value={formatManilaDateTime(req.inspectedAt)} /> : null}
                     {req.damageDescription ? <SummaryCell label="Damage" value={req.damageDescription} wide /> : null}
@@ -482,6 +487,7 @@ export function OwnerScreen({
                     size="sm"
                     className="mt-3 w-full"
                     onClick={() => openConfirmation("return", req)}
+                    disabled={req.needsUnitReconciliation}
                   >
                     Record item return
                   </Button>
@@ -492,17 +498,17 @@ export function OwnerScreen({
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
                     Returned {req.returnedAt ? formatManilaDateTime(req.returnedAt) : "just now"}{req.returnedEarly ? " (early)" : ""}.{req.returnedEarly ? ` The agreed rental period (${formatDateRange(req.startDate, req.endDate)}) is preserved.` : ""} The unit stays inside the shop and unavailable until you complete the inspection and clearance.
                   </p>
-                  <ReturnInspectionForm
+                  {req.needsUnitReconciliation ? null : <ReturnInspectionForm
                     key={req.id}
                     pending={pendingActionId === req.id}
                     onSubmit={(inspection) => runSingleAction(req.id, () => onSubmitInspection(req.id, inspection))}
-                  />
+                  />}
                 </div>
               ) : req.status === "Clearance" ? (
                 <div className="mt-4 rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-3">
                   <p className="text-xs font-semibold text-foreground">Awaiting clearance</p>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    {req.rentableAfterInspection === false
+                    {req.cleaningRequired ? "The rental can finish, but this physical dress remains unavailable until the owner confirms cleaning is complete." : req.rentableAfterInspection === false
                       ? "The item was inspected and marked not fit to rent. Completing clearance will keep one unit in damaged stock and unavailable for future bookings."
                       : "The item was inspected and marked fit to rent. Completing clearance closes the rental and releases the unit back to available stock."}
                   </p>
@@ -511,6 +517,7 @@ export function OwnerScreen({
                     size="sm"
                     className="mt-3 w-full"
                     onClick={() => openConfirmation("clearance", req)}
+                    disabled={req.needsUnitReconciliation}
                   >
                     Confirm clearance &amp; complete rental
                   </Button>
@@ -519,7 +526,7 @@ export function OwnerScreen({
                 <div className="mt-4 rounded-xl border border-primary/20 bg-primary/5 p-3">
                   <p className="text-xs font-semibold text-foreground">Rental completed</p>
                   <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    {req.rentableAfterInspection === false
+                    {req.cleaningRequired ? "The rental is closed. Cleaning was required; check Inventory for the current dress condition." : req.rentableAfterInspection === false
                       ? "The returned unit was marked not fit to rent and remains in damaged stock."
                       : "The rental is closed and the fit unit was released back to available stock."}
                   </p>
@@ -605,11 +612,11 @@ export function OwnerScreen({
               {confirmation.kind === "pickup"
                 ? `Confirm that the renter physically received ${confirmation.request.itemName}. The rental will move to Ongoing, the actual pickup time will be recorded, and the unit will be counted as currently rented.`
                 : confirmation.kind === "return"
-                  ? `Confirm that ${confirmation.request.itemName} is physically back in the shop. The actual return date and time will be recorded and the item will move to inspection. It stays unavailable until clearance.`
+                  ? `Confirm that ${confirmation.request.itemName}${confirmation.request.unitCode ? " (" + confirmation.request.unitCode + ")" : ""} is physically back in the shop. The actual return date and time will be recorded and the item will move to inspection. It stays unavailable until clearance.`
                   : confirmation.kind === "cancel"
                     ? `This cancels ${confirmation.request.itemName} before pickup. Reserved inventory will be released and the renter will be notified. This cannot be undone.`
                     : confirmation.kind === "clearance"
-                      ? confirmation.request.rentableAfterInspection === false
+                      ? confirmation.request.cleaningRequired ? "Complete the rental while the dress remains unavailable for cleaning." : confirmation.request.rentableAfterInspection === false
                         ? `You confirmed ${confirmation.request.itemName} is not fit to rent. Completing clearance will close the rental and add one unit to damaged stock so it stays unavailable.`
                         : `You confirmed ${confirmation.request.itemName} is fit to rent. Completing clearance will close the rental and release the unit back to available stock.`
                       : `This removes ${confirmation.request.itemName} from your shop history only. The customer's rental record, messages, and feedback remain intact.`}
@@ -618,6 +625,16 @@ export function OwnerScreen({
               <p role="alert" className="mt-4 rounded-xl border border-rose-500/25 bg-rose-500/5 px-3 py-2 text-xs font-medium leading-relaxed text-rose-700">
                 {actionError}
               </p>
+            ) : null}
+            {confirmation.kind === "pickup" ? (
+              <label className="mt-4 grid gap-1 text-sm font-medium">
+                Select the actual physical dress
+                <select value={pickupUnit} onChange={e => setPickupUnit(e.target.value)} disabled={isConfirming} className="w-full rounded-xl border border-input bg-background p-3 text-sm">
+                  <option value="">Choose an available dress code</option>
+                  {(confirmation.request.pickupUnits ?? []).map(u => <option value={u.id} key={u.id}>{u.code}</option>)}
+                </select>
+                <span className="text-xs text-muted-foreground">Match the code on the dress you are handing to the renter. The server will verify availability again.</span>
+              </label>
             ) : null}
             {confirmation.kind === "cancel" ? (
               <label htmlFor="owner-cancel-reason" className="mt-4 block text-xs font-medium text-foreground">
@@ -644,7 +661,7 @@ export function OwnerScreen({
                 variant={confirmation.kind === "cancel" || confirmation.kind === "delete" ? "destructive" : "default"}
                 className="w-full sm:w-auto"
                 onClick={() => void confirmRequestAction()}
-                disabled={isConfirming || (confirmation.kind === "cancel" && cancelReason.trim().length < 3)}
+                disabled={isConfirming || (confirmation.kind === "pickup" && !pickupUnit) || (confirmation.kind === "cancel" && cancelReason.trim().length < 3)}
               >
                 {isConfirming ? (
                   <>
@@ -696,10 +713,12 @@ function ReturnInspectionForm({
   const [damageDescription, setDamageDescription] = useState("")
   const [notes, setNotes] = useState("")
   const [rentable, setRentable] = useState(true)
+  const [cleaningRequired, setCleaningRequired] = useState(false)
   const [error, setError] = useState("")
 
   const damagedOrIncomplete = condition === "Damaged" || condition === "Incomplete" || !componentsComplete
-  const effectiveRentable = damagedOrIncomplete ? false : rentable
+  const effectiveCleaning = !damagedOrIncomplete && cleaningRequired
+  const effectiveRentable = damagedOrIncomplete || effectiveCleaning ? false : rentable
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -724,6 +743,7 @@ function ReturnInspectionForm({
       damageDescription: damageDescription.trim(),
       notes: notes.trim(),
       rentable: effectiveRentable,
+      cleaningRequired: effectiveCleaning,
     })
   }
 
@@ -794,11 +814,15 @@ function ReturnInspectionForm({
         />
       </label>
 
+      <label className="flex items-start gap-2 rounded-lg border border-border px-3 py-2 text-xs font-medium">
+        <input type="checkbox" checked={effectiveCleaning} disabled={damagedOrIncomplete} onChange={e => setCleaningRequired(e.target.checked)} className="mt-0.5 size-4 accent-primary" />
+        <span>Cleaning is needed before renting again<span className="block text-xs font-normal text-muted-foreground">The rental can finish, but the dress stays unavailable until cleaning is confirmed.</span></span>
+      </label>
       <label className="flex items-start gap-2 rounded-lg bg-secondary/60 px-3 py-2 text-[11px] font-medium text-foreground">
         <input
           type="checkbox"
           checked={effectiveRentable}
-          disabled={damagedOrIncomplete}
+          disabled={damagedOrIncomplete || effectiveCleaning}
           onChange={(event) => setRentable(event.target.checked)}
           className="mt-0.5 size-3.5 accent-primary"
         />

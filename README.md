@@ -47,9 +47,10 @@ Requirements: Node.js 20.9 or newer and pnpm.
 
 1. Install dependencies with `pnpm install`.
 2. Configure the environment variables listed in `.env.example`. In Vercel, Neon and Blob integrations provide their credentials; keep them out of source control.
-3. For a new database, apply `scripts/001-create-tables.sql` once.
+3. For a new database, apply scripts 001 through 006 in filename order.
 4. For an existing database, review the preflight checks below, then apply `scripts/002-phase1-integrity.sql` in order through an authorized SQL migration workflow. The migration is additive; it does not delete or rewrite application rows. It adds `store_items.is_active` when missing, integrity checks, indexes, and `NOT VALID` foreign keys so existing historical rows are preserved. Validate those foreign keys after separately reviewing any legacy exceptions.
-5. Start the development app with `pnpm dev`.
+5. Apply scripts 003 through 006 in order; follow the Phase 2A.1 release procedure below before 006.
+6. Start the development app with `pnpm dev`.
 
 Before adding the unique review index or foreign keys to an existing database, check for conflicting keys and orphaned records. This example returns counts only:
 
@@ -92,7 +93,7 @@ pnpm exec tsc --noEmit
 pnpm build
 ```
 
-There is no automated test script in `package.json` yet. Use the acceptance checklist below for authorized end-to-end testing; use independent test accounts and test listings, not shared demo identities.
+Run `pnpm test` against a disposable database with migrations 001–006 applied. Never point integration tests at production. Use the acceptance checklist below for authorized end-to-end testing; use independent test accounts and test listings, not shared demo identities.
 
 ## Server actions
 
@@ -142,3 +143,47 @@ For each flow, record **Passed**, **Failed**, or **Not Executed**. Do not use pr
 18. Inventory cannot be reduced below existing commitments.
 19. Data persists after refresh/restart.
 20. TypeScript checking and production builds succeed.
+
+## Phase 2A.1 — individual physical dresses
+
+- One listing remains visible to customers. Each physical copy has a permanent globally unique readable code, e.g. D-1. Label the actual dress with that code; codes do not change on rename or retirement.
+- Owner **Shop → Inventory** manages individual records (add, damage, repair, cleaning, cleaning completed, retire and history). Owners must confirm and give a reason. Numeric stock/damaged edits are rejected on the server. The aggregate columns remain transactionally maintained compatibility counters for the Phase 2A booking/conflict queries; `damaged_count` includes units needing cleaning.
+- Assign a particular available unit at physical pickup, after the existing date and inventory safeguards. A partial unique index prevents two held rentals sharing a code. Return and inspection keep that same unit held. Clearance completes the transaction and releases the unit only if fit; cleaning/damage stays unavailable until the owner verifies it.
+- No existing rental dates, price, acceptance rules, account records or historical reviews are changed. No automatic refund, new approval policy, QR or payment system is introduced.
+
+### Safe release order
+
+1. Review the draft PR and keep main/production untouched.
+2. Configure the **exact feature Git branch** Preview environment variables: `DATABASE_URL` (test branch), `NEON_AUTH_BASE_URL` (same test branch), `PREVIEW_NEON_ENDPOINT_ID` (matching non-secret endpoint ID). The runtime/build refuses a Preview with missing or mixed endpoint values. Keep the production settings unchanged. Add that preview's exact HTTPS origin to the **test** Neon Auth trusted domains. Do not test photo uploads with a shared production Blob token.
+3. Confirm the test database is not production. Take a restore point if needed. On that test branch, review the following read-only preflight. Counts greater than zero require owner/admin review, not deletion:
+
+   ```sql
+   SELECT i.id, i.inventory_count, i.damaged_count, count(r.id) AS held
+   FROM store_items i LEFT JOIN rental_requests r ON i.id=r.item_id
+     AND r.status IN ('Ongoing','Overdue','Returned','Clearance')
+   GROUP BY i.id,i.inventory_count,i.damaged_count
+   HAVING i.inventory_count < i.damaged_count + count(r.id);
+   ```
+4. Apply `scripts/006-phase2a1-individual-units.sql` to the isolated testing branch as a transaction. Migration creates one unit per existing aggregate stock count, preserving existing damage totals and booking records. It never links historical transactions to invented IDs. Legacy active rentals stay held; reconcile the actual dress code in Inventory before changing stock or confirming new pickups. If physical identity is unknown, do not guess: investigate the real stock and rental first.
+5. Redeploy Preview after environment changes. Test both existing test accounts, the owner Inventory tab, physical pickup, inspection/cleaning, partial repair, blocked retirement/duplicate pickup, refresh, and renter visibility.
+6. Only after acceptance and explicit approval: pause production writes/traffic in a maintenance window, take a backup/restore point, apply 006 to production, then deploy the reviewed code immediately. Previous app code is not fully compatible with the new count constraints or rental unit assignments; do not leave the old app accepting mutations after migration. Do not downgrade blindly, roll back via the approved restore/deploy process.
+
+### Post-migration verification (read-only)
+
+```sql
+SELECT i.id, i.inventory_count, i.damaged_count,
+       count(u.id) FILTER (WHERE u.status <> 'retired') AS physical,
+       count(u.id) FILTER (WHERE u.status IN ('damaged','cleaning')) AS unavailable
+FROM store_items i LEFT JOIN dress_units u ON u.item_id=i.id
+GROUP BY i.id,i.inventory_count,i.damaged_count
+HAVING i.inventory_count <> count(u.id) FILTER (WHERE u.status <> 'retired')
+    OR i.damaged_count <> count(u.id) FILTER (WHERE u.status IN ('damaged','cleaning'));
+-- Expected: no rows.
+SELECT count(*) AS legacy_held_to_reconcile FROM rental_requests
+ WHERE unit_id IS NULL AND status IN ('Ongoing','Overdue','Returned','Clearance');
+-- Expected: reflects legacy active rentals, not a migration failure.
+```
+
+Automated checks cover date restrictions, early returns, capacity conflicts, code creation,
+concurrent pickup, cleaning, repair, retirement, authorization, reconciliation and aggregate
+integrity. Browser QA against the isolated Neon Preview is required before production release.

@@ -3,6 +3,7 @@ import "server-only"
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm"
 import { db } from "@/lib/db"
 import {
+  dressUnits,
   notifications,
   rentalMessages,
   rentalRequests,
@@ -22,6 +23,7 @@ import {
   getReturnDeadline,
   isEarlyReturn,
 } from "@/lib/rental-lifecycle"
+import { getOwnedPickupUnitChoices } from "@/lib/dress-units"
 import { syncRentalLifecycle } from "@/lib/rental-sync"
 
 export async function getOwnerShopRating(ownerUserId: string): Promise<ShopRatingSummary> {
@@ -75,6 +77,13 @@ export async function getRentalOverviewForUser(
   const ownerItemIds = Array.from(new Set(
     rows.filter((request) => request.ownerUserId === userId).map((request) => request.itemId),
   ))
+  const [ownerUnits, assignedCodes] = await Promise.all([
+    getOwnedPickupUnitChoices(userId, ownerItemIds),
+    rows.some(r => r.unitId)
+      ? db.select({ id: dressUnits.id, code: dressUnits.code }).from(dressUnits).where(inArray(dressUnits.id, rows.flatMap(r => r.unitId ? [r.unitId] : [])))
+      : Promise.resolve([]),
+  ])
+  const unitCodes = new Map(assignedCodes.map(u => [u.id, u.code]))
   const ownerStockRows = ownerItemIds.length === 0
     ? []
     : await db
@@ -270,7 +279,9 @@ export async function getRentalOverviewForUser(
       const conflicting = request.ownerUserId === userId && request.status === "Overdue"
         ? ownerContext?.unfulfillable[0]
         : undefined
-      const pickupBlockedReason = request.ownerUserId === userId && request.status === "Ready for Pickup" && ownerContext?.stock
+      const legacyHeld = ownerContext?.requests.some(r => (HELD_UNIT_STATUSES as readonly string[]).includes(r.status) && !r.unitId)
+      const physicalChoices = ownerUnits.filter(u => u.itemId === request.itemId && u.status === "available").map(({ id, code }) => ({ id, code }))
+      const basicPickupBlockedReason = request.ownerUserId === userId && request.status === "Ready for Pickup" && ownerContext?.stock
         ? describePickupInventoryBlock({
             itemName: request.itemName,
             inventoryCount: ownerContext.stock.inventoryCount,
@@ -278,6 +289,9 @@ export async function getRentalOverviewForUser(
             otherUnits: ownerContext.requests.filter((candidate) => candidate.id !== request.id),
           })
         : null
+      const pickupBlockedReason = request.status === "Ready for Pickup" && ownerContext
+        ? basicPickupBlockedReason ?? (legacyHeld ? "Reconcile older active rentals in Inventory before confirming pickup." : !physicalChoices.length ? "No available physical dress. Check Inventory." : null)
+        : basicPickupBlockedReason
       const pickupScheduleReason = request.ownerUserId === userId && request.status === "Ready for Pickup"
         ? describePickupScheduleBlock({ startDate: request.startDate, endDate: request.endDate, today })
         : null
@@ -286,6 +300,10 @@ export async function getRentalOverviewForUser(
         id: request.id,
         itemId: request.itemId,
         itemName: request.itemName,
+        unitCode: request.unitId ? unitCodes.get(request.unitId) ?? null : null,
+        cleaningRequired: request.cleaningRequired,
+        pickupUnits: request.ownerUserId === userId && request.status === "Ready for Pickup" && !legacyHeld ? physicalChoices : [],
+        needsUnitReconciliation: request.ownerUserId === userId && (HELD_UNIT_STATUSES as readonly string[]).includes(request.status) && !request.unitId,
         store: request.storeName,
         customerName: request.customerName,
         startDate: request.startDate,

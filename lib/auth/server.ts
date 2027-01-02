@@ -3,6 +3,10 @@ import { headers } from "next/headers"
 import { createNeonAuth } from "@neondatabase/auth/next/server"
 import { createAuthServer, extractNeonAuthCookies } from "@neondatabase/auth/server"
 
+import { verifyPreviewBackend } from "@/lib/backend-environment"
+
+verifyPreviewBackend(process.env)
+
 const baseUrl = process.env.NEON_AUTH_BASE_URL
 const configuredCookieSecret = process.env.NEON_AUTH_COOKIE_SECRET?.trim()
 const databaseUrl = process.env.DATABASE_URL
